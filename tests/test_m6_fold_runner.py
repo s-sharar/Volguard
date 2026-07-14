@@ -13,8 +13,14 @@ from volguard.config import EvalConfig
 from volguard.datasets.splits import build_split_manifest
 from volguard.datasets.types import Fold
 from volguard.models.baselines import PersistenceBaseline
-from volguard.models.fold_runner import apply_w_floor, build_fold_context, run_fold_forecasts
+from volguard.models.fold_runner import (
+    apply_w_floor,
+    build_fold_context,
+    history_view,
+    run_fold_forecasts,
+)
 from volguard.models.inputs import load_eval_panel
+from volguard.models.types import FittedBaseline
 
 _SIGNATURE = "tenors=7,14,30,60,90,180|moneyness=-2,-1.5,-1,-0.5,0,0.5,1,1.5,2"
 
@@ -113,6 +119,8 @@ def test_b0_forecasts_equal_previous_day_and_ignore_future_poison(tmp_path: Path
     poison_batch = run_fold_forecasts(model, build_fold_context(poisoned, fold, cfg), cfg=cfg)
 
     assert len(clean_batch.records) == len(poison_batch.records) > 0
+    assert {rec.split for rec in clean_batch.records} <= {"validation", "test"}
+    assert "train" not in {rec.split for rec in clean_batch.records}
     for clean_rec, poison_rec in zip(clean_batch.records, poison_batch.records, strict=True):
         assert clean_rec.target_date == poison_rec.target_date
         assert clean_rec.issue_date < clean_rec.target_date
@@ -130,3 +138,74 @@ def test_w_floor_records_pre_floor_negatives() -> None:
     assert count == 54
     assert pre_min == pytest.approx(-0.01)
     assert np.all(floored >= 0.0)
+
+
+class _OracleModel:
+    """Tries to read the target row; the harness must make that impossible."""
+
+    model_id = "oracle"
+
+    def __init__(self) -> None:
+        self.fit_rows: int | None = None
+        self.fit_test_indices: tuple[int, ...] | None = None
+
+    def fit(self, ctx, *, cfg, tune, frozen_hyperparameters):  # type: ignore[no-untyped-def]
+        del cfg, frozen_hyperparameters
+        self.fit_rows = len(ctx.dates)
+        self.fit_test_indices = ctx.test_indices
+
+        return FittedBaseline(
+            model_id=self.model_id,
+            fold_id=ctx.fold.fold_id,
+            train_start=ctx.fold.train_start,
+            train_end=ctx.fold.train_end,
+            hyperparameters={"tune": tune},
+            state={},
+        )
+
+    def predict_next(self, fitted, *, ctx, history_end, issue_date, target_date, cfg):  # type: ignore[no-untyped-def]
+        del fitted, issue_date, target_date, cfg
+        return np.asarray(ctx.grid_w[history_end], dtype=np.float64)
+
+
+def _ctx(tmp_path: Path):  # type: ignore[no-untyped-def]
+    panel = load_eval_panel(_write_panel(tmp_path))
+    fold = Fold(
+        fold_id=0,
+        train_start=date(2024, 1, 1),
+        train_end=date(2024, 1, 5),
+        validation_start=date(2024, 1, 5),
+        validation_end=date(2024, 1, 8),
+        test_start=date(2024, 1, 8),
+        test_end=date(2024, 1, 11),
+        tune_hyperparameters=True,
+    )
+    return build_fold_context(panel, fold, EvalConfig())
+
+
+def test_oracle_model_cannot_read_target_row(tmp_path: Path) -> None:
+    with pytest.raises(IndexError):
+        run_fold_forecasts(_OracleModel(), _ctx(tmp_path), cfg=EvalConfig())
+
+
+def test_fit_never_sees_test_rows(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    oracle = _OracleModel()
+    with pytest.raises(IndexError):
+        run_fold_forecasts(oracle, ctx, cfg=EvalConfig())
+    assert oracle.fit_test_indices == ()
+    assert oracle.fit_rows == max(ctx.validation_indices) + 1
+    frozen = _OracleModel()
+    with pytest.raises(IndexError):
+        run_fold_forecasts(frozen, ctx, cfg=EvalConfig(), frozen_hyperparameters={"x": 1})
+    assert frozen.fit_rows == max(ctx.train_indices) + 1
+
+
+def test_history_view_rejects_out_of_range(tmp_path: Path) -> None:
+
+    ctx = _ctx(tmp_path)
+    with pytest.raises(ValueError, match="out of range"):
+        history_view(ctx, 0)
+    view = history_view(ctx, 3)
+    assert view.grid_w.shape[0] == 3
+    assert all(i < 3 for i in view.train_indices + view.validation_indices + view.test_indices)

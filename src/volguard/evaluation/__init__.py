@@ -9,15 +9,18 @@ from volguard.evaluation.metrics import (
     skill_score,
     weighted_surface_loss,
 )
+from volguard.evaluation.records import AtomicErrorRecord, SignificanceRecord
 from volguard.evaluation.regimes import RegimeLabel, label_regime
 from volguard.evaluation.weights import metric_weights, total_variance_to_iv
 
 __all__ = [
+    "AtomicErrorRecord",
     "DMResult",
     "DayEvaluation",
     "DiagnosticRecord",
     "EvaluationResult",
     "RegimeLabel",
+    "SignificanceRecord",
     "SurfaceLoss",
     "aggregate_from_atomic",
     "benjamini_hochberg",

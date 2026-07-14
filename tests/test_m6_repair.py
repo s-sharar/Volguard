@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import cvxpy as cp
 import numpy as np
 import pytest
+from cvxpy.error import SolverError
 
+import volguard.surface.repair as repair_module
 from volguard.features.surface_quality import check_model_grid
 from volguard.surface.arbitrage import check_surface
 from volguard.surface.repair import (
@@ -187,6 +190,22 @@ def test_rejects_invalid_weights_and_settings() -> None:
         repair_surface(k, w, taus, move_tol=0.0)
     with pytest.raises(ValueError, match="move_tol"):
         repair_surface(k, w, taus, move_tol=-1e-8)
+    for eps in (float("nan"), float("inf"), -1e-8):
+        with pytest.raises(ValueError, match="eps"):
+            repair_surface_result(k, w, taus, eps=eps)
+
+
+def test_solver_error_is_normalized_to_repair_convergence_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    k, w, taus = _calendar_violation()
+
+    def _raise_solver_error(*_args: object, **_kwargs: object) -> None:
+        raise SolverError("forced solver failure")
+
+    monkeypatch.setattr(cp.Problem, "solve", _raise_solver_error)
+    with pytest.raises(RepairConvergenceError, match="solver failed"):
+        repair_surface_result(k, w, taus)
 
 
 # --- Native-grid repair (M5 6x9 tenor-specific geometry) ---
@@ -214,6 +233,40 @@ def test_native_clean_surface_is_identity() -> None:
     assert result.iterations == 0
     assert result.arbitrage_report.ok
     np.testing.assert_allclose(result.repaired_w, w)
+
+
+def test_native_eps_is_validated_and_capped_at_canonical_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    k, w, taus = _clean_native_surface()
+    for eps in (float("nan"), float("inf"), -1e-8):
+        with pytest.raises(ValueError, match="eps"):
+            repair_surface_native(k, w, taus, eps=eps)
+
+    seen: list[float] = []
+    original = check_model_grid
+
+    def _recording_check(
+        k_grid: np.ndarray,
+        w_grid: np.ndarray,
+        tau_grid: np.ndarray,
+        *,
+        calendar_points: int = 9,
+        eps: float = 1e-10,
+    ) -> object:
+        seen.append(eps)
+        return original(
+            k_grid,
+            w_grid,
+            tau_grid,
+            calendar_points=calendar_points,
+            eps=eps,
+        )
+
+    monkeypatch.setattr(repair_module, "check_model_grid", _recording_check)
+    result = repair_surface_native(k, w, taus, eps=1e-3)
+    assert result.arbitrage_report.ok
+    assert seen == [pytest.approx(1e-10)]
 
 
 def test_native_repairs_calendar_violation() -> None:

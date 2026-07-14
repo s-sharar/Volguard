@@ -7,12 +7,13 @@ which is what the parallel-agent workstreams in the plan rely on.
 
 from __future__ import annotations
 
+import re
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Raw-SVI has five free parameters, so a slice needs at least five points to fit
 # (matches the floor in ``surface/fit.py``); a snap needs two expiries for any
@@ -26,6 +27,7 @@ _OHLC_RESOLUTIONS_MINUTES = frozenset({1, 3, 5, 10, 15, 30, 60, 120, 180, 360, 7
 # Deribit also exposes one-second DVOL candles, but that cadence is unsafe for
 # this full-history batch pipeline and unnecessary for daily features.
 _DVOL_RESOLUTIONS_SECONDS = frozenset({60, 3_600, 43_200, 86_400})
+_SAFE_REGISTRY_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.duckdb$")
 
 # Repo root = three levels up from this file: src/volguard/config.py -> repo/
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -277,6 +279,8 @@ class CurateConfig(BaseModel):
 class RepairEvalConfig(BaseModel):
     """Post-forecast arbitrage-repair tolerances (shared + native)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     max_iter: int = Field(default=10, gt=0)
     move_tol: float = Field(default=1e-10, gt=0.0)
     calendar_points: int = Field(default=9, ge=3)
@@ -285,6 +289,8 @@ class RepairEvalConfig(BaseModel):
 
 class BaselineConfig(BaseModel):
     """Hyperparameter grids for B0-B4 (tuned on fold 0/1 validation only)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     ewma_lambdas: list[float] = Field(default_factory=lambda: [0.05, 0.10, 0.20, 0.40, 0.70, 1.0])
     pca_components: list[int] = Field(default_factory=lambda: [3, 4, 5])
@@ -302,13 +308,15 @@ class BaselineConfig(BaseModel):
             raise ValueError("ridge_alphas must be positive")
         if not self.ridge_mean_windows or any(n < 1 for n in self.ridge_mean_windows):
             raise ValueError("ridge_mean_windows must be positive")
-        if not self.ridge_rv_horizons or any(n < 1 for n in self.ridge_rv_horizons):
-            raise ValueError("ridge_rv_horizons must be positive")
+        if self.ridge_rv_horizons != [1, 5, 22]:
+            raise ValueError("ridge_rv_horizons is frozen to [1, 5, 22]")
         return self
 
 
 class MetricsConfig(BaseModel):
     """Primary / robustness weight schemes for the evaluation harness."""
+
+    model_config = ConfigDict(extra="forbid")
 
     primary_weight: str = "vega"
     robustness_weights: list[str] = Field(default_factory=lambda: ["uniform", "vega_reliability"])
@@ -328,7 +336,9 @@ class MetricsConfig(BaseModel):
 class SignificanceConfig(BaseModel):
     """Diebold-Mariano settings for one-day surface-loss comparisons."""
 
-    dm_lag: int = Field(default=0, ge=0)
+    model_config = ConfigDict(extra="forbid")
+
+    dm_lag: int = Field(default=5, ge=0)
     hln_correction: bool = True
     two_sided: bool = True
     bh_adjust_cells: bool = True
@@ -338,17 +348,41 @@ class SignificanceConfig(BaseModel):
 class RegimeConfig(BaseModel):
     """Calm / stress labeling from fold-training DVOL quantiles."""
 
+    model_config = ConfigDict(extra="forbid")
+
     stress_dvol_quantile: float = Field(default=0.8, gt=0.0, lt=1.0)
 
 
 class ArtifactPathsConfig(BaseModel):
     """Append-only experiment artifact locations (gitignored runs, tracked log)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     experiments_dir: Path = Field(default_factory=lambda: REPO_ROOT / "experiments")
     registry_filename: str = "registry.duckdb"
     experiment_log_path: Path = Field(
         default_factory=lambda: REPO_ROOT / "docs" / "experiment-log.md"
     )
+
+    @field_validator("registry_filename")
+    @classmethod
+    def _safe_registry_filename(cls, value: str) -> str:
+        stem = value.split(".", maxsplit=1)[0].upper()
+        reserved = {"CON", "PRN", "AUX", "NUL"} | {
+            f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
+        }
+        if (
+            not _SAFE_REGISTRY_FILENAME.fullmatch(value)
+            or value in {".", ".."}
+            or Path(value).name != value
+            or "/" in value
+            or "\\" in value
+            or stem in reserved
+        ):
+            raise ValueError("registry_filename must be a safe basename")
+        if not value.endswith(".duckdb"):
+            raise ValueError("registry_filename must end with .duckdb")
+        return value
 
     @property
     def runs_dir(self) -> Path:
@@ -363,6 +397,8 @@ class ArtifactPathsConfig(BaseModel):
 
 class EvalConfig(BaseModel):
     """Walk-forward settings plus M6 harness / baseline / artifact contracts."""
+
+    model_config = ConfigDict(extra="forbid")
 
     initial_train_months: int = 18
     val_months: int = 2
@@ -385,6 +421,8 @@ class EvalConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_windows(self) -> EvalConfig:
+        if self.val_months < 1:
+            raise ValueError("val_months must be positive")
         if self.initial_fit_months < 1:
             raise ValueError("initial_train_months must exceed val_months")
         if self.test_months < 1 or self.step_months < 1:

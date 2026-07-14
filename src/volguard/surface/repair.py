@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import cvxpy as cp
 import numpy as np
+from cvxpy.error import SolverError
 from numpy.typing import NDArray
 
 from volguard.curate.blackiv import black76_price, black76_vega
@@ -43,6 +44,7 @@ _SURFACE_NDIM = 2
 _K_GRID_NDIM = 1
 _W_FLOOR = 1e-10
 _DEFAULT_CALENDAR_POINTS = 9
+_CANONICAL_CERTIFICATION_EPS = 1e-10
 # OSQP's default tolerances (1e-5) leave constraint residuals around 1e-7 that
 # the arbitrage checker would then flag on the repaired surface; tight eps plus
 # solution polishing brings residuals to ~1e-12.
@@ -234,6 +236,13 @@ def _validate_solver_settings(*, max_iter: int, move_tol: float) -> None:
         raise ValueError("move_tol must be finite and positive")
 
 
+def _certification_eps(eps: float) -> float:
+    """Validate a requested tolerance and never weaken canonical certification."""
+    if isinstance(eps, bool) or not np.isfinite(eps) or eps < 0.0:
+        raise ValueError("eps must be finite and nonnegative")
+    return min(float(eps), _CANONICAL_CERTIFICATION_EPS)
+
+
 def _validate_weights(weights: FloatArray | None, shape: tuple[int, ...]) -> FloatArray:
     if weights is None:
         weight_grid = np.ones(shape, dtype=float)
@@ -347,7 +356,10 @@ def _solve_linearized_qp_step(
 
     problem = cp.Problem(objective, constraints)
     solve_kwargs = _OSQP_OPTS if solver == cp.OSQP else {}
-    problem.solve(solver=solver, **solve_kwargs)
+    try:
+        problem.solve(solver=solver, **solve_kwargs)
+    except SolverError as exc:
+        raise RepairConvergenceError(f"repair solver failed: {exc}") from exc
     return _finalize_qp_solution(problem, x)
 
 
@@ -383,7 +395,10 @@ def _solve_native_linearized_qp_step(
 
     problem = cp.Problem(objective, constraints)
     solve_kwargs = _OSQP_OPTS if solver == cp.OSQP else {}
-    problem.solve(solver=solver, **solve_kwargs)
+    try:
+        problem.solve(solver=solver, **solve_kwargs)
+    except SolverError as exc:
+        raise RepairConvergenceError(f"repair solver failed: {exc}") from exc
     return _finalize_qp_solution(problem, x)
 
 
@@ -477,6 +492,7 @@ def repair_surface_result(
     weight_grid = _validate_shared_inputs(
         k_grid, w_by_tenor, taus, weights, max_iter=max_iter, move_tol=move_tol
     )
+    check_eps = _certification_eps(eps)
 
     sqrt_w = np.sqrt(weight_grid)
     strikes = np.exp(k_grid)
@@ -493,13 +509,13 @@ def repair_surface_result(
         )
 
     def _check(current: FloatArray) -> ArbReport:
-        return check_surface(k_grid, current, taus, eps=eps)
+        return check_surface(k_grid, current, taus, eps=check_eps)
 
     return _run_certified_sequential_qp(
         target=w_by_tenor,
         max_iter=max_iter,
         move_tol=move_tol,
-        initial_report=check_surface(k_grid, w_by_tenor, taus, eps=eps),
+        initial_report=check_surface(k_grid, w_by_tenor, taus, eps=check_eps),
         step=_step,
         check=_check,
     )
@@ -549,6 +565,7 @@ def repair_surface_native(
     max_iter: int = 10,
     move_tol: float = 1e-10,
     calendar_points: int = _DEFAULT_CALENDAR_POINTS,
+    eps: float = _CANONICAL_CERTIFICATION_EPS,
 ) -> RepairResult:
     """Project a native per-tenor grid onto the nearest arb-free surface.
 
@@ -570,6 +587,7 @@ def repair_surface_native(
         move_tol=move_tol,
         calendar_points=calendar_points,
     )
+    check_eps = _certification_eps(eps)
     calendar_pairs = _build_calendar_pair_matrices(k_by_tenor, calendar_points=n_calendar_points)
     strikes_by_tenor = np.exp(k_by_tenor)
     chosen = solver or cp.OSQP
@@ -585,14 +603,24 @@ def repair_surface_native(
         )
 
     def _check(current: FloatArray) -> ArbReport:
-        return check_model_grid(k_by_tenor, current, taus, calendar_points=n_calendar_points)
+        return check_model_grid(
+            k_by_tenor,
+            current,
+            taus,
+            calendar_points=n_calendar_points,
+            eps=check_eps,
+        )
 
     return _run_certified_sequential_qp(
         target=w_by_tenor,
         max_iter=max_iter,
         move_tol=move_tol,
         initial_report=check_model_grid(
-            k_by_tenor, w_by_tenor, taus, calendar_points=n_calendar_points
+            k_by_tenor,
+            w_by_tenor,
+            taus,
+            calendar_points=n_calendar_points,
+            eps=check_eps,
         ),
         step=_step,
         check=_check,

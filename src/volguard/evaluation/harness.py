@@ -1,15 +1,14 @@
-"""Evaluate forecast batches: metrics, skill, regimes, DM, repair, diagnostics."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 from volguard.config import EvalConfig
-from volguard.evaluation.diagnostics import DiagnosticRecord
+from volguard.datasets.types import Split
+from volguard.evaluation.diagnostics import DiagnosticRecord, build_split_diagnostics
 from volguard.evaluation.dm import DMResult, benjamini_hochberg, diebold_mariano
 from volguard.evaluation.metrics import (
     aggregate_from_atomic,
@@ -18,16 +17,33 @@ from volguard.evaluation.metrics import (
     skill_score,
     weighted_surface_loss,
 )
+from volguard.evaluation.records import (
+    AtomicErrorRecord,
+    ErrorSample,
+    SignificanceRecord,
+    significance_record,
+)
 from volguard.evaluation.regimes import RegimeLabel, label_regime
-from volguard.evaluation.weights import metric_weights, total_variance_to_iv
-from volguard.features.surface_quality import check_model_grid
+from volguard.evaluation.weights import (
+    metric_schemes,
+    metric_weights,
+    total_variance_to_iv,
+    vega_weights_for_target,
+)
+from volguard.features.surface_quality import SurfaceDomainQuality, check_model_grid
 from volguard.models.fold_runner import FoldContext
 from volguard.models.types import ForecastBatch, ForecastRecord, MetricRecord
-from volguard.surface.repair import RepairConvergenceError, RepairResult, repair_surface_native
+from volguard.surface.repair import (
+    RepairConvergenceError,
+    RepairResult,
+    forecast_geometry_k,
+    repair_surface_native,
+)
 
 FloatArray = NDArray[np.float64]
 RepairStatus = Literal["ok", "failed", "skipped"]
-AtomKey = tuple[str, str, str]  # variant, scheme, domain
+AtomKey = tuple[str, str, str, str]  # variant, scheme, domain, sample
+_MIN_DM_OBSERVATIONS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +75,8 @@ class EvaluationResult:
     days: tuple[DayEvaluation, ...]
     metrics: tuple[MetricRecord, ...]
     diagnostics: tuple[DiagnosticRecord, ...]
+    atomic_errors: tuple[AtomicErrorRecord, ...] = ()
+    significance: tuple[SignificanceRecord, ...] = ()
     dm_vs_b0: tuple[DMResult, ...] = ()
     cell_dm_pvalues: FloatArray | None = None
     cell_dm_pvalues_bh: FloatArray | None = None
@@ -66,28 +84,38 @@ class EvaluationResult:
 
 
 @dataclass
-class _DayAccumulators:
-    atom_sq: dict[AtomKey, list[FloatArray]]
-    atom_abs: dict[AtomKey, list[FloatArray]]
-    atom_w: dict[AtomKey, list[FloatArray]]
-    daily_model_mse: list[float]
-    daily_b0_mse: list[float]
-    cell_loss_model: list[FloatArray]
-    cell_loss_b0: list[FloatArray]
-    daily_model_mse_rep: list[float]
-    daily_b0_mse_rep: list[float]
+class _SplitAccumulator:
+    atom_sq: dict[AtomKey, list[FloatArray]] = field(default_factory=dict)
+    atom_abs: dict[AtomKey, list[FloatArray]] = field(default_factory=dict)
+    atom_w: dict[AtomKey, list[FloatArray]] = field(default_factory=dict)
+    atomic_errors: list[AtomicErrorRecord] = field(default_factory=list)
+    daily_model_mse: list[float] = field(default_factory=list)
+    daily_b0_mse: list[float] = field(default_factory=list)
+    cell_loss_model: list[FloatArray] = field(default_factory=list)
+    cell_loss_b0: list[FloatArray] = field(default_factory=list)
+    skill_weights: list[FloatArray] = field(default_factory=list)
+    daily_model_mse_raw_paired: list[float] = field(default_factory=list)
+    daily_b0_mse_raw_paired: list[float] = field(default_factory=list)
+    cell_loss_model_raw_paired: list[FloatArray] = field(default_factory=list)
+    cell_loss_b0_raw_paired: list[FloatArray] = field(default_factory=list)
+    skill_weights_raw_paired: list[FloatArray] = field(default_factory=list)
+    daily_model_mse_rep: list[float] = field(default_factory=list)
+    daily_b0_mse_rep: list[float] = field(default_factory=list)
+    cell_loss_model_rep: list[FloatArray] = field(default_factory=list)
+    cell_loss_b0_rep: list[FloatArray] = field(default_factory=list)
+    skill_weights_rep: list[FloatArray] = field(default_factory=list)
     repair_fail: int = 0
     repair_ok: int = 0
     pre_floor_neg: int = 0
-    pre_floor_days: int = 0
     dist_l2: list[float] = field(default_factory=list)
     dist_linf: list[float] = field(default_factory=list)
-    raw_arb_bfly: int = 0
-    raw_arb_vert: int = 0
-    raw_arb_cal: int = 0
-    rep_arb_bfly: int = 0
-    rep_arb_vert: int = 0
-    rep_arb_cal: int = 0
+    raw_arb: list[SurfaceDomainQuality] = field(default_factory=list)
+    repaired_arb: list[SurfaceDomainQuality] = field(default_factory=list)
+    invalid_geometry: int = 0
+
+
+def _forecast_k(ctx: FoldContext, w: FloatArray) -> FloatArray:
+    return forecast_geometry_k(np.asarray(ctx.grid_spec.moneyness, dtype=np.float64), w)
 
 
 def _try_repair(
@@ -95,18 +123,15 @@ def _try_repair(
     record: ForecastRecord,
     cfg: EvalConfig,
 ) -> tuple[FloatArray | None, RepairStatus, float | None, float | None]:
-    # Geometry is frozen from the issue/forecast state's native axes (target k retained
-    # for scoring only). Use issue-date k to avoid target leakage into repair.
-    issue_idx = ctx.dates.index(record.issue_date)
-    k_issue = ctx.grid_k[issue_idx]
     try:
         result: RepairResult = repair_surface_native(
-            k_issue,
+            _forecast_k(ctx, record.raw_w),
             record.raw_w,
             ctx.taus,
             max_iter=cfg.repair.max_iter,
             move_tol=cfg.repair.move_tol,
             calendar_points=cfg.repair.calendar_points,
+            eps=cfg.repair.eps,
         )
         return (
             result.repaired_w,
@@ -118,26 +143,12 @@ def _try_repair(
         return None, "failed", None, None
 
 
-def _schemes(cfg: EvalConfig) -> tuple[str, ...]:
-    primary = cfg.metrics.primary_weight
-    rest = [s for s in cfg.metrics.robustness_weights if s != primary]
-    return (primary, *rest)
-
-
-def _vega_weights(ctx: FoldContext, target_idx: int, target_w: FloatArray) -> FloatArray:
-    return metric_weights(
-        scheme="vega",
-        reliability=ctx.reliability[target_idx],
-        k_grid=ctx.grid_k[target_idx],
-        w_grid=target_w,
-        taus=ctx.taus,
-    )
-
-
 def _append_atoms(
-    acc: _DayAccumulators,
+    acc: _SplitAccumulator,
     *,
-    variant: str,
+    record: ForecastRecord,
+    variant: Literal["raw", "repaired"],
+    sample: Literal["full", "repair_paired"],
     schemes: tuple[str, ...],
     reliability: FloatArray,
     target_k: FloatArray,
@@ -155,27 +166,59 @@ def _append_atoms(
             w_grid=target_w,
             taus=taus,
         )
-        for domain, pred, actual in (
-            ("w", pred_w, target_w),
-            ("iv", pred_iv, target_iv),
-        ):
-            key: AtomKey = (variant, scheme, domain)
-            acc.atom_sq.setdefault(key, []).append(cell_squared_errors(pred, actual))
-            acc.atom_abs.setdefault(key, []).append(cell_abs_errors(pred, actual))
+        for domain, pred, actual in (("w", pred_w, target_w), ("iv", pred_iv, target_iv)):
+            squared = cell_squared_errors(pred, actual)
+            absolute = cell_abs_errors(pred, actual)
+            key: AtomKey = (variant, scheme, domain, sample)
+            acc.atom_sq.setdefault(key, []).append(squared)
+            acc.atom_abs.setdefault(key, []).append(absolute)
             acc.atom_w.setdefault(key, []).append(weights)
+            for tenor_index, moneyness_index in np.ndindex(squared.shape):
+                acc.atomic_errors.append(
+                    AtomicErrorRecord(
+                        model_id=record.model_id,
+                        fold_id=record.fold_id,
+                        split=record.split,
+                        variant=variant,
+                        target_date=record.target_date,
+                        tenor_index=tenor_index,
+                        moneyness_index=moneyness_index,
+                        domain=domain,  # type: ignore[arg-type]
+                        weight_scheme=scheme,
+                        sample=sample,
+                        squared_error=float(squared[tenor_index, moneyness_index]),
+                        absolute_error=float(absolute[tenor_index, moneyness_index]),
+                        weight=float(weights[tenor_index, moneyness_index]),
+                    )
+                )
 
 
-def _count_arb(
-    k_issue: FloatArray,
+def _check_arbitrage(
+    ctx: FoldContext,
+    forecast_k: FloatArray,
     w_grid: FloatArray,
-    taus: FloatArray,
-    calendar_points: int,
-) -> tuple[int, int, int]:
-    report = check_model_grid(k_issue, w_grid, taus, calendar_points=calendar_points)
-    return report.butterfly_violations, report.vertical_violations, report.calendar_violations
+    cfg: EvalConfig,
+) -> SurfaceDomainQuality:
+    return check_model_grid(
+        forecast_k,
+        w_grid,
+        ctx.taus,
+        calendar_points=cfg.repair.calendar_points,
+        eps=cfg.repair.eps,
+    )
 
 
-def _evaluate_one_day(
+def _raw_day_forecast(day: DayEvaluation) -> FloatArray:
+    return day.record.raw_w
+
+
+def _repaired_day_forecast(day: DayEvaluation) -> FloatArray:
+    if day.repaired_w is None:
+        raise ValueError("repaired forecast requested for a repair-failure day")
+    return day.repaired_w
+
+
+def _evaluate_one_day(  # noqa: PLR0915 - coordinates one atomic day evaluation
     record: ForecastRecord,
     ctx: FoldContext,
     *,
@@ -184,7 +227,7 @@ def _evaluate_one_day(
     b0_by_target: dict,
     b0_repaired: dict,
     apply_repair: bool,
-    acc: _DayAccumulators,
+    acc: _SplitAccumulator,
 ) -> DayEvaluation:
     target_idx = ctx.dates.index(record.target_date)
     target_w = ctx.grid_w[target_idx]
@@ -209,35 +252,31 @@ def _evaluate_one_day(
         elif repair_status == "failed":
             acc.repair_fail += 1
 
-    acc.pre_floor_days += 1
     acc.pre_floor_neg += record.pre_floor_negative_count
+    try:
+        forecast_k = _forecast_k(ctx, record.raw_w)
+        acc.raw_arb.append(_check_arbitrage(ctx, forecast_k, record.raw_w, cfg))
+        if repaired_w is not None:
+            acc.repaired_arb.append(_check_arbitrage(ctx, forecast_k, repaired_w, cfg))
+    except ValueError:
+        acc.invalid_geometry += 1
 
-    issue_idx = ctx.dates.index(record.issue_date)
-    k_issue = ctx.grid_k[issue_idx]
-    bfly, vert, cal = _count_arb(k_issue, record.raw_w, ctx.taus, cfg.repair.calendar_points)
-    acc.raw_arb_bfly += bfly
-    acc.raw_arb_vert += vert
-    acc.raw_arb_cal += cal
-    if repaired_w is not None:
-        bfly, vert, cal = _count_arb(k_issue, repaired_w, ctx.taus, cfg.repair.calendar_points)
-        acc.rep_arb_bfly += bfly
-        acc.rep_arb_vert += vert
-        acc.rep_arb_cal += cal
-
-    vega_w = _vega_weights(ctx, target_idx, target_w)
+    vega_w = vega_weights_for_target(ctx, target_idx, target_w)
     loss_w = weighted_surface_loss(record.raw_w, target_w, vega_w)
     loss_iv = weighted_surface_loss(pred_iv, target_iv, vega_w)
-    acc.daily_model_mse.append(loss_w.mse)
-
     if record.target_date in b0_by_target:
         b0_rec = b0_by_target[record.target_date]
+        acc.daily_model_mse.append(loss_w.mse)
         acc.daily_b0_mse.append(weighted_surface_loss(b0_rec.raw_w, target_w, vega_w).mse)
         acc.cell_loss_model.append(cell_squared_errors(record.raw_w, target_w))
         acc.cell_loss_b0.append(cell_squared_errors(b0_rec.raw_w, target_w))
+        acc.skill_weights.append(vega_w)
 
     _append_atoms(
         acc,
+        record=record,
         variant="raw",
+        sample="full",
         schemes=schemes,
         reliability=reliability,
         target_k=target_k,
@@ -248,22 +287,39 @@ def _evaluate_one_day(
         taus=ctx.taus,
     )
     if repaired_w is not None and repaired_iv is not None:
-        _append_atoms(
-            acc,
-            variant="repaired",
-            schemes=schemes,
-            reliability=reliability,
-            target_k=target_k,
-            target_w=target_w,
-            target_iv=target_iv,
-            pred_w=repaired_w,
-            pred_iv=repaired_iv,
-            taus=ctx.taus,
-        )
+        for variant, pred_w, pred_iv_value in (
+            ("raw", record.raw_w, pred_iv),
+            ("repaired", repaired_w, repaired_iv),
+        ):
+            _append_atoms(
+                acc,
+                record=record,
+                variant=variant,  # type: ignore[arg-type]
+                sample="repair_paired",
+                schemes=schemes,
+                reliability=reliability,
+                target_k=target_k,
+                target_w=target_w,
+                target_iv=target_iv,
+                pred_w=pred_w,
+                pred_iv=pred_iv_value,
+                taus=ctx.taus,
+            )
         if record.target_date in b0_repaired:
             b0_rep_w = b0_repaired[record.target_date]
+            b0_raw_w = b0_by_target[record.target_date].raw_w
+            acc.daily_model_mse_raw_paired.append(loss_w.mse)
+            acc.daily_b0_mse_raw_paired.append(
+                weighted_surface_loss(b0_raw_w, target_w, vega_w).mse
+            )
+            acc.cell_loss_model_raw_paired.append(cell_squared_errors(record.raw_w, target_w))
+            acc.cell_loss_b0_raw_paired.append(cell_squared_errors(b0_raw_w, target_w))
+            acc.skill_weights_raw_paired.append(vega_w)
             acc.daily_model_mse_rep.append(weighted_surface_loss(repaired_w, target_w, vega_w).mse)
             acc.daily_b0_mse_rep.append(weighted_surface_loss(b0_rep_w, target_w, vega_w).mse)
+            acc.cell_loss_model_rep.append(cell_squared_errors(repaired_w, target_w))
+            acc.cell_loss_b0_rep.append(cell_squared_errors(b0_rep_w, target_w))
+            acc.skill_weights_rep.append(vega_w)
 
     return DayEvaluation(
         record=record,
@@ -284,11 +340,11 @@ def _evaluate_one_day(
 
 
 def _metric_row(
+    batch: ForecastBatch,
+    split: Split,
     *,
-    model_id: str,
-    fold_id: int,
-    variant: str,
-    scope: str,
+    variant: Literal["raw", "repaired"],
+    scope: Literal["overall", "fold", "tenor", "moneyness", "cell", "regime"],
     metric: str,
     value: float,
     n: int,
@@ -296,11 +352,11 @@ def _metric_row(
     scope_key: str | None = None,
 ) -> MetricRecord:
     return MetricRecord(
-        model_id=model_id,
-        fold_id=fold_id,
-        split="all",
-        variant=variant,  # type: ignore[arg-type]
-        scope=scope,  # type: ignore[arg-type]
+        model_id=batch.model_id,
+        fold_id=batch.fold_id,
+        split=split,
+        variant=variant,
+        scope=scope,
         metric=metric,
         value=value,
         n=n,
@@ -311,27 +367,25 @@ def _metric_row(
 
 def _overall_metrics(
     batch: ForecastBatch,
-    acc: _DayAccumulators,
+    split: Split,
+    acc: _SplitAccumulator,
 ) -> list[MetricRecord]:
     rows: list[MetricRecord] = []
-    for (variant, scheme, domain), sq_list in acc.atom_sq.items():
+    for (variant, scheme, domain, sample), sq_list in acc.atom_sq.items():
         agg = aggregate_from_atomic(
             np.stack(sq_list),
-            np.stack(acc.atom_abs[(variant, scheme, domain)]),
-            np.stack(acc.atom_w[(variant, scheme, domain)]),
+            np.stack(acc.atom_abs[(variant, scheme, domain, sample)]),
+            np.stack(acc.atom_w[(variant, scheme, domain, sample)]),
         )
-        for name, value in (
-            (f"mse_{domain}", agg.mse),
-            (f"rmse_{domain}", agg.rmse),
-            (f"mae_{domain}", agg.mae),
-        ):
+        suffix = "" if sample == "full" else "_repair_paired"
+        for name, value in (("mse", agg.mse), ("rmse", agg.rmse), ("mae", agg.mae)):
             rows.append(
                 _metric_row(
-                    model_id=batch.model_id,
-                    fold_id=batch.fold_id,
-                    variant=variant,
+                    batch,
+                    split,
+                    variant=variant,  # type: ignore[arg-type]
                     scope="overall",
-                    metric=name,
+                    metric=f"{name}_{domain}{suffix}",
                     value=value,
                     n=agg.n_cells,
                     weight_scheme=scheme,
@@ -342,297 +396,298 @@ def _overall_metrics(
 
 def _regime_metrics(
     batch: ForecastBatch,
+    split: Split,
     days: list[DayEvaluation],
     ctx: FoldContext,
+    b0_by_target: dict,
+    b0_repaired: dict,
 ) -> list[MetricRecord]:
     rows: list[MetricRecord] = []
     for regime_name in ("calm", "stress", "unknown"):
-        subset = [d for d in days if d.regime == regime_name]
+        subset = [day for day in days if day.regime == regime_name]
         if not subset:
             continue
-        sq = np.stack([cell_squared_errors(d.record.raw_w, d.target_w) for d in subset])
-        ab = np.stack([cell_abs_errors(d.record.raw_w, d.target_w) for d in subset])
-        ww = np.stack(
-            [_vega_weights(ctx, ctx.dates.index(d.record.target_date), d.target_w) for d in subset]
+        repair_days = [day for day in subset if day.repaired_w is not None]
+        variants = (
+            ("raw", "mse_w", subset, _raw_day_forecast),
+            ("raw", "mse_w_repair_paired", repair_days, _raw_day_forecast),
+            ("repaired", "mse_w_repair_paired", repair_days, _repaired_day_forecast),
         )
-        agg = aggregate_from_atomic(sq, ab, ww)
-        rows.append(
-            _metric_row(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                variant="raw",
-                scope="regime",
-                metric="mse_w",
-                value=agg.mse,
-                n=agg.n_cells,
-                weight_scheme="vega",
-                scope_key=regime_name,
+        for variant, metric_name, variant_days, forecast in variants:
+            if not variant_days:
+                continue
+            squared = np.stack(
+                [cell_squared_errors(forecast(day), day.target_w) for day in variant_days]
             )
-        )
-    return rows
-
-
-def _skill_and_dm(
-    batch: ForecastBatch,
-    days: list[DayEvaluation],
-    ctx: FoldContext,
-    cfg: EvalConfig,
-    acc: _DayAccumulators,
-    b0_by_target: dict,
-) -> tuple[list[MetricRecord], list[DMResult], FloatArray | None, FloatArray | None]:
-    metrics: list[MetricRecord] = []
-    dm_results: list[DMResult] = []
-    cell_p = cell_p_bh = None
-    if not (acc.daily_b0_mse and len(acc.daily_b0_mse) == len(acc.daily_model_mse)):
-        return metrics, dm_results, cell_p, cell_p_bh
-
-    if acc.cell_loss_model:
-        m_sq = np.stack(acc.cell_loss_model)
-        b_sq = np.stack(acc.cell_loss_b0)
-        paired = [d for d in days if d.record.target_date in b0_by_target]
-        ww = np.stack(
-            [_vega_weights(ctx, ctx.dates.index(d.record.target_date), d.target_w) for d in paired]
-        )
-        m_agg = aggregate_from_atomic(m_sq, np.sqrt(m_sq), ww)
-        b_agg = aggregate_from_atomic(b_sq, np.sqrt(b_sq), ww)
-        sk = skill_score(m_agg.mse, b_agg.mse)
-    else:
-        sk = skill_score(float(np.mean(acc.daily_model_mse)), float(np.mean(acc.daily_b0_mse)))
-    metrics.append(
-        _metric_row(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            variant="raw",
-            scope="overall",
-            metric="skill_mse_w",
-            value=sk,
-            n=len(acc.daily_model_mse),
-            weight_scheme="vega",
-        )
-    )
-    dm_results.append(
-        diebold_mariano(
-            np.asarray(acc.daily_model_mse),
-            np.asarray(acc.daily_b0_mse),
-            lag=cfg.significance.dm_lag,
-            hln_correction=cfg.significance.hln_correction,
-            two_sided=cfg.significance.two_sided,
-        )
-    )
-    if acc.daily_model_mse_rep and len(acc.daily_model_mse_rep) == len(acc.daily_b0_mse_rep):
-        metrics.append(
-            _metric_row(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                variant="repaired",
-                scope="overall",
-                metric="skill_mse_w",
-                value=skill_score(
-                    float(np.mean(acc.daily_model_mse_rep)),
-                    float(np.mean(acc.daily_b0_mse_rep)),
-                ),
-                n=len(acc.daily_model_mse_rep),
-                weight_scheme="vega",
-            )
-        )
-        dm_results.append(
-            diebold_mariano(
-                np.asarray(acc.daily_model_mse_rep),
-                np.asarray(acc.daily_b0_mse_rep),
-                lag=cfg.significance.dm_lag,
-                hln_correction=cfg.significance.hln_correction,
-                two_sided=cfg.significance.two_sided,
-            )
-        )
-
-    if acc.cell_loss_model:
-        m_cells = np.stack(acc.cell_loss_model)
-        b_cells = np.stack(acc.cell_loss_b0)
-        pvals = np.ones((6, 9), dtype=np.float64)
-        for j in range(6):
-            for i in range(9):
-                try:
-                    result = diebold_mariano(
-                        m_cells[:, j, i],
-                        b_cells[:, j, i],
-                        lag=cfg.significance.dm_lag,
-                        hln_correction=cfg.significance.hln_correction,
-                        two_sided=cfg.significance.two_sided,
+            weights = np.stack(
+                [
+                    vega_weights_for_target(
+                        ctx, ctx.dates.index(day.record.target_date), day.target_w
                     )
-                    pvals[j, i] = result.p_value
-                except ValueError:
-                    pvals[j, i] = 1.0
-        cell_p = pvals
-        if cfg.significance.bh_adjust_cells:
-            cell_p_bh = benjamini_hochberg(pvals.ravel()).reshape(6, 9)
-    return metrics, dm_results, cell_p, cell_p_bh
-
-
-def _diagnostics(
-    batch: ForecastBatch,
-    days: list[DayEvaluation],
-    acc: _DayAccumulators,
-) -> list[DiagnosticRecord]:
-    n_days = max(len(days), 1)
-    rows = [
-        DiagnosticRecord(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            split="all",
-            variant="raw",
-            kind="butterfly",
-            value=acc.raw_arb_bfly / n_days,
-            numerator=float(acc.raw_arb_bfly),
-            denominator=float(n_days),
-        ),
-        DiagnosticRecord(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            split="all",
-            variant="raw",
-            kind="vertical",
-            value=acc.raw_arb_vert / n_days,
-            numerator=float(acc.raw_arb_vert),
-            denominator=float(n_days),
-        ),
-        DiagnosticRecord(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            split="all",
-            variant="raw",
-            kind="calendar",
-            value=acc.raw_arb_cal / n_days,
-            numerator=float(acc.raw_arb_cal),
-            denominator=float(n_days),
-        ),
-        DiagnosticRecord(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            split="all",
-            variant="raw",
-            kind="pre_floor_negative",
-            value=acc.pre_floor_neg / max(acc.pre_floor_days * 54, 1),
-            numerator=float(acc.pre_floor_neg),
-            denominator=float(acc.pre_floor_days * 54),
-        ),
-        DiagnosticRecord(
-            model_id=batch.model_id,
-            fold_id=batch.fold_id,
-            split="all",
-            variant="repaired",
-            kind="repair_failure",
-            value=acc.repair_fail / n_days,
-            numerator=float(acc.repair_fail),
-            denominator=float(n_days),
-        ),
-    ]
-    if acc.dist_l2:
-        rows.append(
-            DiagnosticRecord(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                split="all",
-                variant="repaired",
-                kind="repair_distance_l2",
-                value=float(np.mean(acc.dist_l2)),
-                numerator=float(np.sum(acc.dist_l2)),
-                denominator=float(len(acc.dist_l2)),
+                    for day in variant_days
+                ]
             )
-        )
-    if acc.dist_linf:
-        rows.append(
-            DiagnosticRecord(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                split="all",
-                variant="repaired",
-                kind="repair_distance_linf",
-                value=float(np.mean(acc.dist_linf)),
-                numerator=float(np.sum(acc.dist_linf)),
-                denominator=float(len(acc.dist_linf)),
-            )
-        )
-    if acc.repair_ok:
-        repaired_kinds: tuple[tuple[Literal["butterfly", "vertical", "calendar"], int], ...] = (
-            ("butterfly", acc.rep_arb_bfly),
-            ("vertical", acc.rep_arb_vert),
-            ("calendar", acc.rep_arb_cal),
-        )
-        for kind, num in repaired_kinds:
+            aggregate = aggregate_from_atomic(squared, np.sqrt(squared), weights)
             rows.append(
-                DiagnosticRecord(
-                    model_id=batch.model_id,
-                    fold_id=batch.fold_id,
-                    split="all",
-                    variant="repaired",
-                    kind=kind,
-                    value=num / acc.repair_ok,
-                    numerator=float(num),
-                    denominator=float(acc.repair_ok),
+                _metric_row(
+                    batch,
+                    split,
+                    variant=variant,  # type: ignore[arg-type]
+                    scope="regime",
+                    metric=metric_name,
+                    value=aggregate.mse,
+                    n=aggregate.n_cells,
+                    weight_scheme="vega",
+                    scope_key=regime_name,
+                )
+            )
+
+        comparisons = (
+            (
+                "raw",
+                "full",
+                [day for day in subset if day.record.target_date in b0_by_target],
+                _raw_day_forecast,
+                lambda day: b0_by_target[day.record.target_date].raw_w,
+            ),
+            (
+                "raw",
+                "repair_paired",
+                [day for day in repair_days if day.record.target_date in b0_repaired],
+                _raw_day_forecast,
+                lambda day: b0_by_target[day.record.target_date].raw_w,
+            ),
+            (
+                "repaired",
+                "repair_paired",
+                [day for day in repair_days if day.record.target_date in b0_repaired],
+                _repaired_day_forecast,
+                lambda day: b0_repaired[day.record.target_date],
+            ),
+        )
+        for variant, sample, paired, forecast, benchmark in comparisons:
+            if not paired:
+                continue
+            model_sq = np.stack(
+                [cell_squared_errors(forecast(day), day.target_w) for day in paired]
+            )
+            b0_sq = np.stack([cell_squared_errors(benchmark(day), day.target_w) for day in paired])
+            paired_weights = np.stack(
+                [
+                    vega_weights_for_target(
+                        ctx, ctx.dates.index(day.record.target_date), day.target_w
+                    )
+                    for day in paired
+                ]
+            )
+            model_mse = aggregate_from_atomic(model_sq, np.sqrt(model_sq), paired_weights).mse
+            b0_mse = aggregate_from_atomic(b0_sq, np.sqrt(b0_sq), paired_weights).mse
+            rows.append(
+                _metric_row(
+                    batch,
+                    split,
+                    variant=variant,  # type: ignore[arg-type]
+                    scope="regime",
+                    metric=(
+                        "skill_mse_w_full" if sample == "full" else "skill_mse_w_repair_paired"
+                    ),
+                    value=skill_score(model_mse, b0_mse),
+                    n=int(model_sq.size),
+                    weight_scheme="vega",
+                    scope_key=regime_name,
                 )
             )
     return rows
 
 
+def _skill_significance(
+    batch: ForecastBatch,
+    split: Split,
+    cfg: EvalConfig,
+    acc: _SplitAccumulator,
+) -> tuple[
+    list[MetricRecord],
+    list[DMResult],
+    list[SignificanceRecord],
+    FloatArray | None,
+    FloatArray | None,
+]:
+    metrics: list[MetricRecord] = []
+    dm_results: list[DMResult] = []
+    significance: list[SignificanceRecord] = []
+    cell_p = cell_p_bh = None
+    variants = (
+        (
+            "raw",
+            "full",
+            acc.daily_model_mse,
+            acc.daily_b0_mse,
+            acc.cell_loss_model,
+            acc.cell_loss_b0,
+            acc.skill_weights,
+        ),
+        (
+            "raw",
+            "repair_paired",
+            acc.daily_model_mse_raw_paired,
+            acc.daily_b0_mse_raw_paired,
+            acc.cell_loss_model_raw_paired,
+            acc.cell_loss_b0_raw_paired,
+            acc.skill_weights_raw_paired,
+        ),
+        (
+            "repaired",
+            "repair_paired",
+            acc.daily_model_mse_rep,
+            acc.daily_b0_mse_rep,
+            acc.cell_loss_model_rep,
+            acc.cell_loss_b0_rep,
+            acc.skill_weights_rep,
+        ),
+    )
+    for variant, sample, daily_model, daily_b0, cell_model, cell_b0, weights in variants:
+        if not daily_model or len(daily_model) != len(daily_b0):
+            continue
+        model_cells = np.stack(cell_model)
+        b0_cells = np.stack(cell_b0)
+        stacked_weights = np.stack(weights)
+        model_mse = aggregate_from_atomic(model_cells, np.sqrt(model_cells), stacked_weights).mse
+        b0_mse = aggregate_from_atomic(b0_cells, np.sqrt(b0_cells), stacked_weights).mse
+        metrics.append(
+            _metric_row(
+                batch,
+                split,
+                variant=variant,  # type: ignore[arg-type]
+                scope="overall",
+                metric=("skill_mse_w_full" if sample == "full" else "skill_mse_w_repair_paired"),
+                value=skill_score(model_mse, b0_mse),
+                n=int(model_cells.size),
+                weight_scheme="vega",
+            )
+        )
+        if len(daily_model) < _MIN_DM_OBSERVATIONS:
+            continue
+        overall_dm = diebold_mariano(
+            np.asarray(daily_model),
+            np.asarray(daily_b0),
+            lag=cfg.significance.dm_lag,
+            hln_correction=cfg.significance.hln_correction,
+            two_sided=cfg.significance.two_sided,
+        )
+        dm_results.append(overall_dm)
+        significance.append(
+            significance_record(
+                batch,
+                split,
+                cast(Literal["raw", "repaired"], variant),
+                cast(ErrorSample, sample),
+                "overall",
+                None,
+                overall_dm,
+            )
+        )
+        pvalues = np.ones((6, 9), dtype=np.float64)
+        cell_results: dict[tuple[int, int], DMResult] = {}
+        for tenor_index, moneyness_index in np.ndindex((6, 9)):
+            try:
+                cell_result = diebold_mariano(
+                    model_cells[:, tenor_index, moneyness_index],
+                    b0_cells[:, tenor_index, moneyness_index],
+                    lag=cfg.significance.dm_lag,
+                    hln_correction=cfg.significance.hln_correction,
+                    two_sided=cfg.significance.two_sided,
+                )
+            except ValueError:
+                continue
+            cell_results[(tenor_index, moneyness_index)] = cell_result
+            pvalues[tenor_index, moneyness_index] = cell_result.p_value
+        adjusted = (
+            benjamini_hochberg(pvalues.ravel(), alpha=cfg.significance.alpha).reshape(6, 9)
+            if cfg.significance.bh_adjust_cells
+            else None
+        )
+        for (tenor_index, moneyness_index), cell_result in cell_results.items():
+            significance.append(
+                significance_record(
+                    batch,
+                    split,
+                    variant,  # type: ignore[arg-type]
+                    sample,  # type: ignore[arg-type]
+                    "cell",
+                    f"{tenor_index}:{moneyness_index}",
+                    cell_result,
+                    None if adjusted is None else float(adjusted[tenor_index, moneyness_index]),
+                )
+            )
+        if variant == "raw" and sample == "full":
+            cell_p = pvalues
+            cell_p_bh = adjusted
+    return metrics, dm_results, significance, cell_p, cell_p_bh
+
+
 def _slice_metrics(
     batch: ForecastBatch,
+    split: Split,
     days: list[DayEvaluation],
     ctx: FoldContext,
 ) -> list[MetricRecord]:
     if not days:
         return []
-    sq_all = np.stack([cell_squared_errors(d.record.raw_w, d.target_w) for d in days])
-    abs_all = np.stack([cell_abs_errors(d.record.raw_w, d.target_w) for d in days])
-    w_all = np.stack(
-        [_vega_weights(ctx, ctx.dates.index(d.record.target_date), d.target_w) for d in days]
-    )
     rows: list[MetricRecord] = []
-    for j, tenor in enumerate(ctx.grid_spec.tenors_days):
-        agg = aggregate_from_atomic(sq_all[:, j, :], abs_all[:, j, :], w_all[:, j, :])
-        rows.append(
-            _metric_row(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                variant="raw",
-                scope="tenor",
-                metric="mse_w",
-                value=agg.mse,
-                n=agg.n_cells,
-                weight_scheme="vega",
-                scope_key=str(tenor),
-            )
+    repair_days = [day for day in days if day.repaired_w is not None]
+    variants = (
+        ("raw", "mse_w", days, _raw_day_forecast),
+        ("raw", "mse_w_repair_paired", repair_days, _raw_day_forecast),
+        ("repaired", "mse_w_repair_paired", repair_days, _repaired_day_forecast),
+    )
+    for variant, metric_name, variant_days, forecast in variants:
+        if not variant_days:
+            continue
+        squared = np.stack(
+            [cell_squared_errors(forecast(day), day.target_w) for day in variant_days]
         )
-    for i, money in enumerate(ctx.grid_spec.moneyness):
-        agg = aggregate_from_atomic(sq_all[:, :, i], abs_all[:, :, i], w_all[:, :, i])
-        rows.append(
-            _metric_row(
-                model_id=batch.model_id,
-                fold_id=batch.fold_id,
-                variant="raw",
-                scope="moneyness",
-                metric="mse_w",
-                value=agg.mse,
-                n=agg.n_cells,
-                weight_scheme="vega",
-                scope_key=str(money),
-            )
+        weights = np.stack(
+            [
+                vega_weights_for_target(ctx, ctx.dates.index(day.record.target_date), day.target_w)
+                for day in variant_days
+            ]
         )
-    for j in range(6):
-        for i in range(9):
-            agg = aggregate_from_atomic(sq_all[:, j, i], abs_all[:, j, i], w_all[:, j, i])
-            rows.append(
-                _metric_row(
-                    model_id=batch.model_id,
-                    fold_id=batch.fold_id,
-                    variant="raw",
-                    scope="cell",
-                    metric="mse_w",
-                    value=agg.mse,
-                    n=agg.n_cells,
-                    weight_scheme="vega",
-                    scope_key=f"{j}:{i}",
+        slices = (
+            (
+                "tenor",
+                (
+                    (str(tenor), squared[:, index, :], weights[:, index, :])
+                    for index, tenor in enumerate(ctx.grid_spec.tenors_days)
+                ),
+            ),
+            (
+                "moneyness",
+                (
+                    (str(money), squared[:, :, index], weights[:, :, index])
+                    for index, money in enumerate(ctx.grid_spec.moneyness)
+                ),
+            ),
+            (
+                "cell",
+                ((f"{j}:{i}", squared[:, j, i], weights[:, j, i]) for j, i in np.ndindex((6, 9))),
+            ),
+        )
+        for scope, items in slices:
+            for scope_key, sq_slice, weight_slice in items:
+                aggregate = aggregate_from_atomic(sq_slice, np.sqrt(sq_slice), weight_slice)
+                rows.append(
+                    _metric_row(
+                        batch,
+                        split,
+                        variant=variant,  # type: ignore[arg-type]
+                        scope=scope,  # type: ignore[arg-type]
+                        metric=metric_name,
+                        value=aggregate.mse,
+                        n=aggregate.n_cells,
+                        weight_scheme="vega",
+                        scope_key=scope_key,
+                    )
                 )
-            )
     return rows
 
 
@@ -644,62 +699,82 @@ def evaluate_fold(
     b0_batch: ForecastBatch | None = None,
     apply_repair: bool = True,
 ) -> EvaluationResult:
-    """Score raw (+ repaired) forecasts against the fold panel targets."""
+    """Score validation diagnostics and test-only headline forecasts."""
     if batch.fold_id != ctx.fold.fold_id:
         raise ValueError("ForecastBatch fold_id must match FoldContext")
     if b0_batch is not None and b0_batch.fold_id != batch.fold_id:
         raise ValueError("B0 batch must match fold_id")
 
-    b0_by_target = (
-        {rec.target_date: rec for rec in b0_batch.records} if b0_batch is not None else {}
-    )
+    b0_by_target = {record.target_date: record for record in b0_batch.records} if b0_batch else {}
     b0_repaired: dict = {}
-    if apply_repair and b0_by_target:
-        for target_date, b0_rec in b0_by_target.items():
-            repaired, status, _, _ = _try_repair(ctx, b0_rec, cfg)
+    if apply_repair:
+        for target_date, b0_record in b0_by_target.items():
+            repaired, status, _, _ = _try_repair(ctx, b0_record, cfg)
             if status == "ok" and repaired is not None:
                 b0_repaired[target_date] = repaired
-    schemes = _schemes(cfg)
-    acc = _DayAccumulators(
-        atom_sq={},
-        atom_abs={},
-        atom_w={},
-        daily_model_mse=[],
-        daily_b0_mse=[],
-        cell_loss_model=[],
-        cell_loss_b0=[],
-        daily_model_mse_rep=[],
-        daily_b0_mse_rep=[],
-    )
-    days = [
-        _evaluate_one_day(
-            record,
-            ctx,
-            cfg=cfg,
-            schemes=schemes,
-            b0_by_target=b0_by_target,
-            b0_repaired=b0_repaired,
-            apply_repair=apply_repair,
-            acc=acc,
-        )
-        for record in batch.records
-    ]
 
-    metrics = _overall_metrics(batch, acc)
-    metrics.extend(_regime_metrics(batch, days, ctx))
-    skill_rows, dm_results, cell_p, cell_p_bh = _skill_and_dm(
-        batch, days, ctx, cfg, acc, b0_by_target
-    )
-    metrics.extend(skill_rows)
-    metrics.extend(_slice_metrics(batch, days, ctx))
-    diagnostics = _diagnostics(batch, days, acc)
+    all_days: list[DayEvaluation] = []
+    metrics: list[MetricRecord] = []
+    diagnostics: list[DiagnosticRecord] = []
+    atomic_errors: list[AtomicErrorRecord] = []
+    significance: list[SignificanceRecord] = []
+    dm_results: list[DMResult] = []
+    cell_p = cell_p_bh = None
+    schemes = metric_schemes(cfg)
+    for split in ("validation", "test"):
+        records = [record for record in batch.records if record.split == split]
+        if not records:
+            continue
+        acc = _SplitAccumulator()
+        days = [
+            _evaluate_one_day(
+                record,
+                ctx,
+                cfg=cfg,
+                schemes=schemes,
+                b0_by_target=b0_by_target,
+                b0_repaired=b0_repaired,
+                apply_repair=apply_repair,
+                acc=acc,
+            )
+            for record in records
+        ]
+        all_days.extend(days)
+        metrics.extend(_overall_metrics(batch, split, acc))
+        diagnostics.extend(
+            build_split_diagnostics(
+                batch,
+                split,
+                n_days=len(days),
+                calendar_points=cfg.repair.calendar_points,
+                raw_arb=acc.raw_arb,
+                repaired_arb=acc.repaired_arb,
+                pre_floor_neg=acc.pre_floor_neg,
+                repair_fail=acc.repair_fail,
+                repair_ok=acc.repair_ok,
+                dist_l2=acc.dist_l2,
+                dist_linf=acc.dist_linf,
+                invalid_geometry=acc.invalid_geometry,
+            )
+        )
+        atomic_errors.extend(acc.atomic_errors)
+        if split != "test":
+            continue
+        metrics.extend(_regime_metrics(batch, split, days, ctx, b0_by_target, b0_repaired))
+        skill, dm, sig, cell_p, cell_p_bh = _skill_significance(batch, split, cfg, acc)
+        metrics.extend(skill)
+        dm_results.extend(dm)
+        significance.extend(sig)
+        metrics.extend(_slice_metrics(batch, split, days, ctx))
 
     return EvaluationResult(
         model_id=batch.model_id,
         fold_id=batch.fold_id,
-        days=tuple(days),
+        days=tuple(all_days),
         metrics=tuple(metrics),
         diagnostics=tuple(diagnostics),
+        atomic_errors=tuple(atomic_errors),
+        significance=tuple(significance),
         dm_vs_b0=tuple(dm_results),
         cell_dm_pvalues=cell_p,
         cell_dm_pvalues_bh=cell_p_bh,

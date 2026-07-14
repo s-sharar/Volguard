@@ -25,7 +25,7 @@ metrics:
   robustness_weights: [uniform, vega_reliability]
 
 significance:
-  dm_lag: 0
+  dm_lag: 5
   hln_correction: true
   two_sided: true
   bh_adjust_cells: true

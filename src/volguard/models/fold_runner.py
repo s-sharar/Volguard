@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -18,6 +19,7 @@ from volguard.models.types import FittedBaseline, ForecastBatch, ForecastRecord,
 
 FloatArray = NDArray[np.float64]
 HyperParams = Mapping[str, object]
+_HORIZON_DAYS = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +141,47 @@ def apply_w_floor(raw: FloatArray, floor: float) -> tuple[FloatArray, int, float
     return floored, count, pre_min
 
 
+def history_view(ctx: FoldContext, end: int) -> FoldContext:
+    """Return ``ctx`` truncated to panel rows ``[0, end)``.
+
+    Models only ever receive truncated views, so a forecast physically cannot
+    read the target row (or anything later): indexing past ``end`` raises.
+    Split index tuples are clipped to the visible rows.
+    """
+    if not 0 < end <= len(ctx.dates):
+        raise ValueError(f"history view end {end} out of range")
+
+    def _clip(indices: tuple[int, ...]) -> tuple[int, ...]:
+        return tuple(i for i in indices if i < end)
+
+    return dataclasses.replace(
+        ctx,
+        dates=ctx.dates[:end],
+        grid_w=ctx.grid_w[:end],
+        grid_k=ctx.grid_k[:end],
+        reliability=ctx.reliability[:end],
+        dvol=ctx.dvol[:end],
+        features=ctx.features[:end],
+        train_indices=_clip(ctx.train_indices),
+        validation_indices=_clip(ctx.validation_indices),
+        test_indices=_clip(ctx.test_indices),
+    )
+
+
+def fit_view(ctx: FoldContext, *, tune: bool) -> FoldContext:
+    """Rows a model may see while fitting: train, plus validation only when tuning.
+
+    Test rows are never visible to ``fit``; validation rows are visible only for
+    hyperparameter selection on the tuning folds.
+    """
+    visible = ctx.train_indices + (ctx.validation_indices if tune else ())
+    return history_view(ctx, max(visible) + 1)
+
+
 def _forecast_splits(fold: Fold) -> tuple[Split, ...]:
+    """Out-of-sample splits only — train targets stay out of the scored batch."""
     del fold
-    return ("train", "validation", "test")
+    return ("validation", "test")
 
 
 def run_fold_forecasts(
@@ -151,15 +191,16 @@ def run_fold_forecasts(
     cfg: EvalConfig,
     frozen_hyperparameters: HyperParams | None = None,
 ) -> ForecastBatch:
-    """Fit on the training interval, then forecast each later day before seeing it.
+    """Fit on the training interval, then forecast validation/test days only.
 
-    Later one-day forecasts may consume earlier realized days (including earlier
-    validation/test realizations once elapsed), but model coefficients remain
-    those returned by ``fit``.
+    Coefficients are frozen after ``fit``. Later one-day forecasts may still
+    consume earlier realized days (including earlier validation/test outcomes
+    once elapsed) through ``history_end``, but train-interval targets are never
+    emitted so evaluation metrics stay out of sample.
     """
     tune = bool(ctx.fold.tune_hyperparameters and frozen_hyperparameters is None)
     fitted = model.fit(
-        ctx,
+        fit_view(ctx, tune=tune),
         cfg=cfg,
         tune=tune,
         frozen_hyperparameters=frozen_hyperparameters,
@@ -173,9 +214,13 @@ def run_fold_forecasts(
             if index == 0:
                 continue
             issue_date = ctx.dates[index - 1]
+            if (target_date - issue_date).days != _HORIZON_DAYS:
+                # A calendar gap would silently turn a 1-day forecast into a
+                # multi-day one; such targets are not forecastable at horizon 1.
+                continue
             predicted = model.predict_next(
                 fitted,
-                ctx=ctx,
+                ctx=history_view(ctx, index),
                 history_end=index,
                 issue_date=issue_date,
                 target_date=target_date,

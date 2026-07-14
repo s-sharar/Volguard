@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import os
+import time
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,12 @@ import polars as pl
 
 from volguard.config import DataConfig, EvalConfig, load_config
 from volguard.evaluation.harness import EvaluationResult, evaluate_fold
+from volguard.evaluation.overall import (
+    cross_fold_metric_records as _cross_fold_metric_records,
+)
+from volguard.evaluation.overall import (
+    cross_fold_significance_records as _cross_fold_significance_records,
+)
 from volguard.experiments.provenance import (
     config_hash,
     dependency_versions,
@@ -21,6 +29,7 @@ from volguard.experiments.provenance import (
     lockfile_hash,
     new_run_id,
     platform_info,
+    sha256_json,
 )
 from volguard.experiments.registry import ExperimentRegistry
 from volguard.experiments.store import RunStore
@@ -52,10 +61,21 @@ class TrainResult:
 @dataclass(frozen=True, slots=True)
 class EvaluateResult:
     run_id: str
+    attempt_id: str
+    evaluation_dir: Path
     evaluations: dict[str, list[EvaluationResult]]
     metrics: tuple[MetricRecord, ...]
     summary: dict[str, Any]
     repair_failures: int
+
+
+def _split_fingerprint(panel) -> str:
+    rows = (
+        panel.split_manifest.select(["fold_id", "target_date", "split", "tune_hyperparameters"])
+        .sort(["fold_id", "target_date"])
+        .to_dicts()
+    )
+    return sha256_json(rows)
 
 
 def _resolve_model_ids(model: str) -> tuple[str, ...]:
@@ -149,7 +169,7 @@ def _persist_fold_artifacts(
     logger.info("trained %s fold %s (%s forecasts)", mid, fold.fold_id, len(batch.records))
 
 
-def train_baselines(
+def train_baselines(  # noqa: PLR0915
     *,
     model: str = "baselines",
     eval_cfg: EvalConfig | None = None,
@@ -167,13 +187,14 @@ def train_baselines(
 
     panel = load_eval_panel(features_root)
     fingerprint = fingerprint_eval_inputs(panel)
+    split_fingerprint = _split_fingerprint(panel)
     folds = folds_from_manifest(panel)
     if not folds:
         raise ValueError("split manifest contains no folds")
 
     rid = run_id or new_run_id()
     store = RunStore(eval_cfg.artifacts.runs_dir)
-    run_dir = store.create_run_dir(rid)
+    store.create_run_dir(rid)
     registry = ExperimentRegistry(eval_cfg.artifacts.registry_path)
 
     cfg_hash = config_hash(eval_cfg)
@@ -201,7 +222,7 @@ def train_baselines(
     try:
         registry.register_run(
             run_id=rid,
-            model_ids=model_ids,
+            model_ids=train_order,
             config_hash=cfg_hash,
             data_fingerprint=fingerprint,
             git_commit=commit,
@@ -224,6 +245,7 @@ def train_baselines(
                 "date_start": panel.dates[0].isoformat(),
                 "date_end": panel.dates[-1].isoformat(),
                 "grid_signature": panel.grid_spec.signature,
+                "split_fingerprint": split_fingerprint,
                 "n_folds": len(folds),
             },
         )
@@ -246,9 +268,13 @@ def train_baselines(
             {
                 "run_id": manifest.run_id,
                 "created_at": manifest.created_at.isoformat(),
-                "model_ids": list(manifest.model_ids),
+                "model_ids": list(train_order),
+                "requested_model_ids": list(model_ids),
+                "materialized_model_ids": list(train_order),
                 "config_hash": manifest.config_hash,
                 "data_fingerprint": manifest.data_fingerprint,
+                "grid_signature": panel.grid_spec.signature,
+                "split_fingerprint": split_fingerprint,
                 "git_commit": manifest.git_commit,
                 "seed": manifest.seed,
             },
@@ -279,9 +305,22 @@ def train_baselines(
                 )
 
         store.write_json(rid, "tuning_trace.json", tuning_trace)
+        (store.run_dir(rid) / ".created").unlink(missing_ok=True)
+        for artifact in sorted(store.run_dir(rid).rglob("*")):
+            if not artifact.is_file():
+                continue
+            relative = artifact.relative_to(store.run_dir(rid)).as_posix()
+            registry.register_artifact(
+                run_id=rid,
+                kind=artifact.suffix.lstrip(".") or "file",
+                relative_path=relative,
+                sha256=store.artifact_digest(rid, relative),
+            )
+        run_dir = store.finalize_run(rid)
         registry.set_status(rid, "trained")
         registry.log_event(rid, "train_completed", {"model_ids": list(train_order)})
     except Exception as exc:
+        store.abort_run(rid)
         registry.set_status(rid, "failed")
         registry.log_event(rid, "train_failed", {"error": str(exc)})
         raise
@@ -300,39 +339,80 @@ def train_baselines(
 def _aggregate_summary(
     evaluations: dict[str, list[EvaluationResult]],
 ) -> tuple[dict[str, Any], int]:
+    def _atoms(model_id: str, variant: str, sample: str) -> dict[tuple[Any, ...], Any]:
+        records = (
+            record
+            for result in evaluations.get(model_id, ())
+            for record in result.atomic_errors
+            if record.split == "test"
+            and record.variant == variant
+            and record.domain == "w"
+            and record.weight_scheme == "vega"
+            and record.sample == sample
+        )
+        return {
+            (
+                record.fold_id,
+                record.target_date,
+                record.tenor_index,
+                record.moneyness_index,
+            ): record
+            for record in records
+        }
+
+    def _paired_mse(model_atoms, benchmark_atoms) -> tuple[float | None, float | None]:
+        shared = model_atoms.keys() & benchmark_atoms.keys()
+        if not shared:
+            return None, None
+        denominator = sum(model_atoms[key].weight for key in shared)
+        if denominator <= 0.0:
+            return None, None
+        model_mse = (
+            sum(model_atoms[key].squared_error * model_atoms[key].weight for key in shared)
+            / denominator
+        )
+        benchmark_mse = (
+            sum(benchmark_atoms[key].squared_error * model_atoms[key].weight for key in shared)
+            / denominator
+        )
+        skill = None if benchmark_mse <= 0.0 else 1.0 - model_mse / benchmark_mse
+        return float(model_mse), None if skill is None else float(skill)
+
     summary: dict[str, Any] = {"models": {}}
     total_repair_failures = 0
+    benchmark = {
+        (variant, sample): _atoms("b0", variant, sample)
+        for variant, sample in (
+            ("raw", "full"),
+            ("raw", "repair_paired"),
+            ("repaired", "repair_paired"),
+        )
+    }
     for model_id, fold_results in evaluations.items():
-        mse_rows: list[float] = []
-        skill_rows: list[float] = []
         repair_fail = 0
         for result in fold_results:
-            for metric in result.metrics:
-                if (
-                    metric.scope == "overall"
-                    and metric.variant == "raw"
-                    and metric.metric == "mse_w"
-                    and metric.weight_scheme == "vega"
-                ):
-                    mse_rows.append(metric.value)
-                if (
-                    metric.scope == "overall"
-                    and metric.metric == "skill_mse_w"
-                    and metric.weight_scheme == "vega"
-                    and metric.variant == "raw"
-                ):
-                    skill_rows.append(metric.value)
             for diag in result.diagnostics:
-                if diag.kind == "repair_failure":
+                if diag.split == "test" and diag.kind == "repair_failure":
                     repair_fail += int(diag.numerator)
         total_repair_failures += repair_fail
+        raw_mse, raw_skill = _paired_mse(
+            _atoms(model_id, "raw", "full"), benchmark[("raw", "full")]
+        )
+        raw_paired_mse, raw_paired_skill = _paired_mse(
+            _atoms(model_id, "raw", "repair_paired"),
+            benchmark[("raw", "repair_paired")],
+        )
+        repaired_mse, repaired_skill = _paired_mse(
+            _atoms(model_id, "repaired", "repair_paired"),
+            benchmark[("repaired", "repair_paired")],
+        )
         summary["models"][model_id] = {
-            "mse_w_vega_raw_fold_mean": (
-                float(sum(mse_rows) / len(mse_rows)) if mse_rows else None
-            ),
-            "skill_mse_w_vega_raw_fold_mean": (
-                float(sum(skill_rows) / len(skill_rows)) if skill_rows else None
-            ),
+            "mse_w_vega_raw": raw_mse,
+            "skill_mse_w_vega_raw": raw_skill,
+            "mse_w_vega_raw_repair_paired": raw_paired_mse,
+            "skill_mse_w_vega_raw_repair_paired": raw_paired_skill,
+            "mse_w_vega_repaired_repair_paired": repaired_mse,
+            "skill_mse_w_vega_repaired_repair_paired": repaired_skill,
             "repair_failure_count": repair_fail,
             "n_folds": len(fold_results),
         }
@@ -340,7 +420,7 @@ def _aggregate_summary(
     return summary, total_repair_failures
 
 
-def evaluate_run(
+def evaluate_run(  # noqa: PLR0912, PLR0915
     *,
     run_id: str | None = None,
     eval_cfg: EvalConfig | None = None,
@@ -367,15 +447,52 @@ def evaluate_run(
             raise FileNotFoundError(f"no forecast artifacts found for run {rid}")
 
     panel = load_eval_panel(features_root)
+    fingerprint = fingerprint_eval_inputs(panel)
+    split_fingerprint = _split_fingerprint(panel)
+    run_row = registry.get_run(rid)
+    if run_row is None:
+        registry.close()
+        raise FileNotFoundError(f"run is not registered: {rid}")
+    input_manifest = store.read_json(rid, "input_manifest.json")
+    if fingerprint != str(run_row["data_fingerprint"]):
+        registry.close()
+        raise ValueError("current data fingerprint does not match the trained run")
+    expected_grid = input_manifest.get("grid_signature")
+    if expected_grid is not None and expected_grid != panel.grid_spec.signature:
+        registry.close()
+        raise ValueError("current grid signature does not match the trained run")
+    expected_split = input_manifest.get("split_fingerprint")
+    if expected_split is not None and expected_split != split_fingerprint:
+        registry.close()
+        raise ValueError("current split fingerprint does not match the trained run")
+
+    attempt_id = f"eval-{new_run_id()}"
+    try:
+        evaluation_dir = store.create_evaluation_dir(rid, attempt_id)
+        registry.begin_evaluation(
+            attempt_id=attempt_id,
+            run_id=rid,
+            evaluation_config_hash=config_hash(eval_cfg),
+            data_fingerprint=fingerprint,
+            grid_signature=panel.grid_spec.signature,
+            split_fingerprint=split_fingerprint,
+            apply_repair=apply_repair,
+        )
+    except Exception:
+        store.abort_evaluation(rid, attempt_id)
+        registry.close()
+        raise
     folds = folds_from_manifest(panel)
     b0_folds = {batch.fold_id: batch for batch in batches.get("b0", [])}
     evaluations: dict[str, list[EvaluationResult]] = {}
     all_metrics: list[MetricRecord] = []
     summary: dict[str, Any] = {}
     repair_failures = 0
+    evaluation_published = False
+    evaluation_registered = False
 
     try:
-        registry.log_event(rid, "evaluate_started", {"run_id": rid})
+        registry.log_event(rid, "evaluate_started", {"run_id": rid, "attempt_id": attempt_id})
         for mid, fold_batches in batches.items():
             evaluations[mid] = []
             for batch in fold_batches:
@@ -401,48 +518,125 @@ def evaluate_run(
                     },
                 )
 
+        all_metrics.extend(_cross_fold_metric_records(evaluations))
         summary, repair_failures = _aggregate_summary(evaluations)
-        store.save_metrics(rid, all_metrics)
-        store.write_json(rid, "summary.json", summary)
-        store.write_parquet(
+        metric_rows = [asdict(metric) for metric in all_metrics]
+        diagnostic_rows = [
+            asdict(record)
+            for fold_results in evaluations.values()
+            for result in fold_results
+            for record in result.diagnostics
+        ]
+        significance_rows = [
+            asdict(record)
+            for fold_results in evaluations.values()
+            for result in fold_results
+            for record in getattr(result, "significance", ())
+        ]
+        significance_rows.extend(
+            asdict(record) for record in _cross_fold_significance_records(evaluations, eval_cfg)
+        )
+        atomic_rows = [
+            asdict(record)
+            for fold_results in evaluations.values()
+            for result in fold_results
+            for record in getattr(result, "atomic_errors", ())
+        ]
+        store.write_evaluation_parquet(
+            rid, attempt_id, "metrics/long.parquet", pl.DataFrame(metric_rows)
+        )
+        store.write_evaluation_parquet(
+            rid, attempt_id, "diagnostics/long.parquet", pl.DataFrame(diagnostic_rows)
+        )
+        store.write_evaluation_parquet(
+            rid, attempt_id, "significance/long.parquet", pl.DataFrame(significance_rows)
+        )
+        store.write_evaluation_parquet(
+            rid, attempt_id, "errors/atomic.parquet", pl.DataFrame(atomic_rows)
+        )
+        store.write_evaluation_json(rid, attempt_id, "summary.json", summary)
+        store.write_evaluation_parquet(
             rid,
+            attempt_id,
             "results/summary_by_model.parquet",
             pl.DataFrame([{"model_id": mid, **vals} for mid, vals in summary["models"].items()]),
         )
-        registry.insert_metrics(
-            [
-                {
-                    "run_id": rid,
-                    "model_id": m.model_id,
-                    "fold_id": m.fold_id,
-                    "split": m.split,
-                    "variant": m.variant,
-                    "scope": m.scope,
-                    "scope_key": m.scope_key,
-                    "metric": m.metric,
-                    "value": m.value,
-                    "n": m.n,
-                    "weight_scheme": m.weight_scheme,
-                }
-                for m in all_metrics
-            ]
-        )
-        status = "evaluated" if repair_failures == 0 else "evaluated_with_repair_failures"
-        registry.set_status(rid, status)
-        registry.log_event(
+        store.write_evaluation_json(
             rid,
-            "evaluate_completed",
-            {"repair_failures": repair_failures, "n_metrics": len(all_metrics)},
+            attempt_id,
+            "attempt.json",
+            {
+                "attempt_id": attempt_id,
+                "run_id": rid,
+                "evaluation_config_hash": config_hash(eval_cfg),
+                "data_fingerprint": fingerprint,
+                "grid_signature": panel.grid_spec.signature,
+                "split_fingerprint": split_fingerprint,
+                "apply_repair": apply_repair,
+            },
         )
+        artifact_rows: list[dict[str, str]] = []
+        for artifact in sorted(evaluation_dir.rglob("*")):
+            if not artifact.is_file():
+                continue
+            relative = artifact.relative_to(evaluation_dir).as_posix()
+            artifact_rows.append(
+                {
+                    "artifact_kind": artifact.suffix.lstrip(".") or "file",
+                    "relative_path": relative,
+                    "sha256": store.evaluation_artifact_digest(rid, attempt_id, relative),
+                }
+            )
+        evaluation_dir = store.finalize_evaluation(rid, attempt_id)
+        evaluation_published = True
+        status = "completed" if repair_failures == 0 else "completed_with_repair_failures"
+        registry.finalize_evaluation(
+            attempt_id=attempt_id,
+            status=status,
+            repair_failures=repair_failures,
+            metrics=metric_rows,
+            diagnostics=diagnostic_rows,
+            significance=significance_rows,
+            artifacts=artifact_rows,
+        )
+        evaluation_registered = True
+        store.confirm_evaluation(rid, attempt_id)
+        try:
+            registry.log_event(
+                rid,
+                "evaluate_completed",
+                {
+                    "attempt_id": attempt_id,
+                    "repair_failures": repair_failures,
+                    "n_metrics": len(all_metrics),
+                },
+            )
+        except Exception:
+            logger.exception("failed to record completion event for %s", attempt_id)
     except Exception as exc:
-        registry.set_status(rid, "evaluate_failed")
-        registry.log_event(rid, "evaluate_failed", {"error": str(exc)})
+        if evaluation_published and not evaluation_registered:
+            try:
+                store.quarantine_evaluation(rid, attempt_id)
+            except Exception:
+                logger.exception("failed to quarantine evaluation %s", attempt_id)
+        else:
+            store.abort_evaluation(rid, attempt_id)
+        if not evaluation_registered:
+            try:
+                registry.fail_evaluation(attempt_id, str(exc))
+                registry.log_event(
+                    rid, "evaluate_failed", {"attempt_id": attempt_id, "error": str(exc)}
+                )
+            except Exception:
+                logger.exception("failed to record evaluation failure for %s", attempt_id)
         raise
     finally:
         registry.close()
 
     return EvaluateResult(
         run_id=rid,
+        attempt_id=attempt_id,
+        evaluation_dir=evaluation_dir,
         evaluations=evaluations,
         metrics=tuple(all_metrics),
         summary=summary,
@@ -458,8 +652,10 @@ def append_experiment_log(
 ) -> None:
     """Append a concise headline block to ``docs/experiment-log.md``."""
     path = Path(eval_cfg.artifacts.experiment_log_path)
+    marker = f"<!-- volguard-evaluation:{evaluate.attempt_id} -->"
     lines = [
         "",
+        marker,
         f"## {train.run_id}",
         "",
         f"- Models: {', '.join(train.model_ids)}",
@@ -468,24 +664,43 @@ def append_experiment_log(
         f"- Git: `{train.manifest.git_commit or 'unknown'}`",
         f"- Repair failures: **{evaluate.repair_failures}**",
         "",
-        "| Model | MSE_w (vega, raw, fold-mean) | Skill vs B0 | Repair fails |",
-        "|-------|------------------------------|-------------|--------------|",
+        "| Model | MSE_w (vega, raw, pooled test) | Skill vs B0 | Repair fails |",
+        "|-------|--------------------------------|-------------|--------------|",
     ]
     for mid, vals in evaluate.summary["models"].items():
-        mse = vals["mse_w_vega_raw_fold_mean"]
-        skill = vals["skill_mse_w_vega_raw_fold_mean"]
+        mse = vals["mse_w_vega_raw"]
+        skill = vals["skill_mse_w_vega_raw"]
         mse_s = "—" if mse is None else f"{mse:.6g}"
         skill_s = "—" if skill is None else f"{skill:.4f}"
         lines.append(f"| {mid} | {mse_s} | {skill_s} | {vals['repair_failure_count']} |")
     lines.append("")
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    placeholder = "_(empty - first entries land with M6 baselines)_"
-    placeholder_legacy = "_(empty — first entries land with M6 baselines)_"
-    if placeholder in existing:
-        existing = existing.replace(placeholder, "").rstrip() + "\n"
-    elif placeholder_legacy in existing:
-        existing = existing.replace(placeholder_legacy, "").rstrip() + "\n"
-    path.write_text(existing.rstrip() + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(descriptor)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out locking experiment log: {path}") from None
+            time.sleep(0.02)
+    try:
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        if marker in existing:
+            return
+        placeholder = "_(empty - first entries land with M6 baselines)_"
+        placeholder_legacy = "_(empty — first entries land with M6 baselines)_"
+        if placeholder in existing:
+            existing = existing.replace(placeholder, "").rstrip() + "\n"
+        elif placeholder_legacy in existing:
+            existing = existing.replace(placeholder_legacy, "").rstrip() + "\n"
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(existing.rstrip() + "\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        lock_path.unlink(missing_ok=True)
 
 
 def train_and_evaluate(

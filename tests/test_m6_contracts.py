@@ -23,6 +23,7 @@ from volguard.config import (
 )
 from volguard.datasets.splits import build_split_manifest
 from volguard.datasets.types import Fold
+from volguard.experiments.store import RunStore
 from volguard.models.inputs import (
     fingerprint_eval_inputs,
     load_eval_panel,
@@ -75,7 +76,7 @@ def test_eval_config_loads_extended_defaults() -> None:
     assert cfg.baselines.pca_components == [3, 4, 5]
     assert cfg.baselines.ridge_alphas[-1] == 100.0
     assert cfg.metrics.primary_weight == "vega"
-    assert cfg.significance.dm_lag == 0
+    assert cfg.significance.dm_lag == 5
     assert cfg.significance.hln_correction is True
     assert cfg.regimes.stress_dvol_quantile == 0.8
     assert cfg.w_floor == 0.0
@@ -93,6 +94,29 @@ def test_eval_config_rejects_invalid_nested_settings() -> None:
         EvalConfig(significance=SignificanceConfig(dm_lag=-1))
     with pytest.raises(ValidationError):
         MetricsConfig(primary_weight="not-a-weight")
+    with pytest.raises(ValidationError):
+        EvalConfig(val_months=0)
+    with pytest.raises(ValidationError):
+        EvalConfig(unknown_m6_setting=True)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        BaselineConfig(ridge_rv_horizons=[1, 5])
+    for filename in (
+        "../registry.duckdb",
+        "CON.duckdb",
+        "foo:bar.duckdb",
+        "foo?.duckdb",
+        "trailing.duckdb ",
+        "control\x01.duckdb",
+    ):
+        with pytest.raises(ValidationError):
+            ArtifactPathsConfig(registry_filename=filename)
+
+
+def test_artifact_paths_reject_explicit_dot_segments(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "runs")
+    store.create_run_dir("safe-run")
+    with pytest.raises(ValueError, match="safe relative path"):
+        store.write_json("safe-run", "metrics/./long.json", {})
 
 
 def test_grid_spec_and_forecast_types_are_immutable() -> None:

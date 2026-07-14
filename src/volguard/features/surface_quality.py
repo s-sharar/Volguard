@@ -115,6 +115,7 @@ def check_model_grid(
     taus: ArrayLike,
     *,
     calendar_points: int = 9,
+    eps: float = _ARBITRAGE_EPS,
 ) -> SurfaceDomainQuality:
     """Check native tenor rows and adjacent-tenor shared fixed-k support.
 
@@ -129,6 +130,8 @@ def check_model_grid(
         taus,
         calendar_points,
     )
+    if isinstance(eps, bool) or not np.isfinite(eps) or eps < 0.0:
+        raise ValueError("eps must be finite and nonnegative")
 
     butterfly_violations = 0
     vertical_violations = 0
@@ -138,7 +141,7 @@ def check_model_grid(
     integrated_vertical_magnitude = 0.0
 
     for k_row, w_row, tau in zip(k, w, tau_values, strict=True):
-        report = check_butterfly_from_w(k_row, w_row, float(tau))
+        report = check_butterfly_from_w(k_row, w_row, float(tau), eps=float(eps))
         butterfly_violations += report.butterfly_violations
         vertical_violations += report.vertical_violations
         max_butterfly_magnitude = max(
@@ -176,6 +179,7 @@ def check_model_grid(
             shared_k,
             np.vstack((short_w, long_w)),
             tau_values[pair_index : pair_index + 2],
+            eps=float(eps),
         )
 
         calendar_violations += pair_report.calendar_violations
@@ -186,10 +190,11 @@ def check_model_grid(
         integrated_calendar_magnitude += pair_report.integrated_calendar_magnitude
 
         raw_deficit = short_w - long_w
-        violating_deficit = np.where(raw_deficit > _ARBITRAGE_EPS, raw_deficit, 0.0)
+        tolerance = float(eps)
+        violating_deficit = np.where(raw_deficit > tolerance, raw_deficit, 0.0)
         relative_deficit = violating_deficit / np.maximum(
             0.5 * (short_w + long_w),
-            _ARBITRAGE_EPS,
+            max(tolerance, np.finfo(np.float64).tiny),
         )
         max_relative_calendar_deficit = max(
             max_relative_calendar_deficit,

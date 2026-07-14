@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -76,7 +77,65 @@ CREATE TABLE IF NOT EXISTS metrics (
     n INTEGER NOT NULL,
     weight_scheme VARCHAR NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS evaluation_attempts (
+    attempt_id VARCHAR PRIMARY KEY,
+    run_id VARCHAR NOT NULL,
+    started_at TIMESTAMP NOT NULL,
+    completed_at TIMESTAMP,
+    status VARCHAR NOT NULL,
+    evaluation_config_hash VARCHAR NOT NULL,
+    data_fingerprint VARCHAR NOT NULL,
+    grid_signature VARCHAR NOT NULL,
+    split_fingerprint VARCHAR NOT NULL,
+    apply_repair BOOLEAN NOT NULL,
+    repair_failures INTEGER,
+    error VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS evaluation_metrics (
+    attempt_id VARCHAR NOT NULL,
+    row_key VARCHAR NOT NULL,
+    model_id VARCHAR NOT NULL,
+    fold_id INTEGER,
+    split VARCHAR NOT NULL,
+    variant VARCHAR NOT NULL,
+    scope VARCHAR NOT NULL,
+    scope_key VARCHAR,
+    metric VARCHAR NOT NULL,
+    value DOUBLE NOT NULL,
+    n INTEGER NOT NULL,
+    weight_scheme VARCHAR NOT NULL,
+    PRIMARY KEY (attempt_id, row_key)
+);
+
+CREATE TABLE IF NOT EXISTS evaluation_diagnostics (
+    attempt_id VARCHAR NOT NULL,
+    row_key VARCHAR NOT NULL,
+    payload_json VARCHAR NOT NULL,
+    PRIMARY KEY (attempt_id, row_key)
+);
+
+CREATE TABLE IF NOT EXISTS evaluation_significance (
+    attempt_id VARCHAR NOT NULL,
+    row_key VARCHAR NOT NULL,
+    payload_json VARCHAR NOT NULL,
+    PRIMARY KEY (attempt_id, row_key)
+);
+
+CREATE TABLE IF NOT EXISTS evaluation_artifacts (
+    attempt_id VARCHAR NOT NULL,
+    relative_path VARCHAR NOT NULL,
+    artifact_kind VARCHAR NOT NULL,
+    sha256 VARCHAR NOT NULL,
+    PRIMARY KEY (attempt_id, relative_path)
+);
 """
+
+
+def _row_key(row: dict[str, Any]) -> str:
+    payload = json.dumps(row, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class ExperimentRegistry:
@@ -240,11 +299,150 @@ class ExperimentRegistry:
             ],
         )
 
+    def begin_evaluation(
+        self,
+        *,
+        attempt_id: str,
+        run_id: str,
+        evaluation_config_hash: str,
+        data_fingerprint: str,
+        grid_signature: str,
+        split_fingerprint: str,
+        apply_repair: bool,
+    ) -> None:
+        if self.get_run(run_id) is None:
+            raise ValueError(f"unknown run_id: {run_id}")
+        self._conn.execute(
+            """INSERT INTO evaluation_attempts
+            (attempt_id, run_id, started_at, completed_at, status,
+             evaluation_config_hash, data_fingerprint, grid_signature,
+             split_fingerprint, apply_repair, repair_failures, error)
+            VALUES (?, ?, ?, NULL, 'started', ?, ?, ?, ?, ?, NULL, NULL)""",
+            [
+                attempt_id,
+                run_id,
+                datetime.now(UTC).replace(tzinfo=None),
+                evaluation_config_hash,
+                data_fingerprint,
+                grid_signature,
+                split_fingerprint,
+                apply_repair,
+            ],
+        )
+
+    def finalize_evaluation(
+        self,
+        *,
+        attempt_id: str,
+        status: str,
+        repair_failures: int,
+        metrics: list[dict[str, Any]],
+        diagnostics: list[dict[str, Any]],
+        significance: list[dict[str, Any]],
+        artifacts: list[dict[str, Any]],
+    ) -> None:
+        if status not in {"completed", "completed_with_repair_failures"}:
+            raise ValueError(f"invalid successful evaluation status: {status}")
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            current = self._conn.execute(
+                "SELECT status FROM evaluation_attempts WHERE attempt_id = ?", [attempt_id]
+            ).fetchone()
+            if current is None:
+                raise ValueError(f"unknown evaluation attempt: {attempt_id}")
+            if current[0] != "started":
+                raise ValueError(f"evaluation attempt is already finalized: {attempt_id}")
+            if metrics:
+                self._conn.executemany(
+                    """INSERT INTO evaluation_metrics VALUES
+                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        [
+                            attempt_id,
+                            _row_key(row),
+                            row["model_id"],
+                            row["fold_id"],
+                            row["split"],
+                            row["variant"],
+                            row["scope"],
+                            row.get("scope_key"),
+                            row["metric"],
+                            row["value"],
+                            row["n"],
+                            row["weight_scheme"],
+                        ]
+                        for row in metrics
+                    ],
+                )
+            if diagnostics:
+                self._conn.executemany(
+                    "INSERT INTO evaluation_diagnostics VALUES (?, ?, ?)",
+                    [
+                        [
+                            attempt_id,
+                            _row_key(row),
+                            json.dumps(row, sort_keys=True, default=str),
+                        ]
+                        for row in diagnostics
+                    ],
+                )
+            if significance:
+                self._conn.executemany(
+                    "INSERT INTO evaluation_significance VALUES (?, ?, ?)",
+                    [
+                        [
+                            attempt_id,
+                            _row_key(row),
+                            json.dumps(row, sort_keys=True, default=str),
+                        ]
+                        for row in significance
+                    ],
+                )
+            if artifacts:
+                self._conn.executemany(
+                    "INSERT INTO evaluation_artifacts VALUES (?, ?, ?, ?)",
+                    [
+                        [attempt_id, row["relative_path"], row["artifact_kind"], row["sha256"]]
+                        for row in artifacts
+                    ],
+                )
+            self._conn.execute(
+                """UPDATE evaluation_attempts
+                SET completed_at = ?, status = ?, repair_failures = ?
+                WHERE attempt_id = ?""",
+                [datetime.now(UTC).replace(tzinfo=None), status, repair_failures, attempt_id],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def fail_evaluation(self, attempt_id: str, error: str) -> None:
+        self._conn.execute(
+            """UPDATE evaluation_attempts
+            SET completed_at = ?, status = 'failed', error = ?
+            WHERE attempt_id = ? AND status = 'started'""",
+            [datetime.now(UTC).replace(tzinfo=None), error, attempt_id],
+        )
+
+    def get_evaluation(self, attempt_id: str) -> dict[str, Any] | None:
+        cur = self._conn.execute(
+            "SELECT * FROM evaluation_attempts WHERE attempt_id = ?", [attempt_id]
+        )
+        columns = [desc[0] for desc in cur.description]
+        row = cur.fetchone()
+        return None if row is None else dict(zip(columns, row, strict=True))
+
     def latest_successful_run_id(self) -> str | None:
         frame = self._conn.execute(
             """
             SELECT run_id FROM runs
-            WHERE status = 'trained' OR status = 'evaluated'
+            WHERE status IN (
+                'trained',
+                'evaluated',
+                'evaluated_with_repair_failures',
+                'evaluate_failed'
+            )
             ORDER BY created_at DESC
             LIMIT 1
             """

@@ -88,6 +88,17 @@ def test_calendar_crossing_inside_shared_overlap_is_measured_on_exact_points() -
     assert not quality.ok
 
 
+def test_relative_calendar_deficit_respects_caller_tolerance() -> None:
+    k = np.array([[-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]])
+    w = np.array([[0.0405, 0.0405, 0.0405], [0.04, 0.04, 0.04]])
+
+    quality = check_model_grid(k, w, np.array([0.25, 0.5]), eps=1e-3)
+
+    assert quality.calendar_violations == 0
+    assert quality.max_relative_calendar_deficit == 0.0
+    assert quality.integrated_relative_calendar_deficit == 0.0
+
+
 def test_calendar_crossing_only_outside_shared_overlap_is_ignored() -> None:
     k = np.array(
         [

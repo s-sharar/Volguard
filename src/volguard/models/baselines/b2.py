@@ -8,7 +8,6 @@ import numpy as np
 from numpy.typing import NDArray
 
 from volguard.config import EvalConfig
-from volguard.models.baselines.common import fit_ar1
 from volguard.models.fold_runner import FoldContext, HyperParams
 from volguard.models.types import FittedBaseline
 from volguard.surface.fit import _RHO_BOUND, _unpack, fit_svi_slice
@@ -17,7 +16,7 @@ from volguard.surface.svi import SVIParams, svi_total_variance
 FloatArray = NDArray[np.float64]
 _N_SVI = 5
 _SOFTPLUS_EPS = 1e-12
-_MIN_AR1_POINTS = 2
+_SINGULAR_EPS = 1e-18
 
 
 def _softplus_inv(value: float) -> float:
@@ -73,6 +72,38 @@ def _clip_params(params: SVIParams) -> tuple[SVIParams, bool]:
         return SVIParams(a=0.04, b=0.0, rho=0.0, m=0.0, sigma=0.1), True
 
 
+def _reconstruct_svi_on_standardized_grid(params: SVIParams, d_grid: FloatArray) -> FloatArray:
+    """Evaluate SVI on native k derived solely from the predicted ATM variance."""
+    d_values = np.asarray(d_grid, dtype=np.float64)
+    if d_values.ndim != 1 or not np.all(np.isfinite(d_values)):
+        raise ValueError("standardized moneyness grid must be finite and 1D")
+    predicted_atm = float(
+        np.asarray(svi_total_variance(params, np.asarray([0.0])), dtype=np.float64)[0]
+    )
+    if not np.isfinite(predicted_atm) or predicted_atm < 0.0:
+        raise ValueError("predicted SVI ATM variance must be finite and nonnegative")
+    native_k = d_values * np.sqrt(predicted_atm)
+    return np.asarray(svi_total_variance(params, native_k), dtype=np.float64)
+
+
+def _fit_ar1_pairs(previous: FloatArray, following: FloatArray) -> tuple[float, float]:
+    """Fit ``following = c + phi * previous`` without inventing gap transitions."""
+    x = np.asarray(previous, dtype=np.float64)
+    y = np.asarray(following, dtype=np.float64)
+    if x.ndim != 1 or x.shape != y.shape or x.size == 0:
+        raise ValueError("AR(1) transitions must be non-empty paired 1D arrays")
+    n = x.size
+    sx = float(x.sum())
+    sy = float(y.sum())
+    sxx = float(np.dot(x, x))
+    sxy = float(np.dot(x, y))
+    denominator = n * sxx - sx * sx
+    if abs(denominator) < _SINGULAR_EPS:
+        return float(np.mean(y)), 0.0
+    phi = (n * sxy - sx * sy) / denominator
+    return (sy - phi * sx) / n, phi
+
+
 class SVIARBaseline:
     """Canonical-tenor SVI fits → unconstrained AR(1) → reconstruct w grid."""
 
@@ -92,7 +123,7 @@ class SVIARBaseline:
     ) -> FittedBaseline:
         del cfg, tune, frozen_hyperparameters
         n_tenor = ctx.grid_w.shape[1]
-        transformed: list[list[FloatArray]] = [[] for _ in range(n_tenor)]
+        transformed: list[dict[int, FloatArray]] = [{} for _ in range(n_tenor)]
         fit_failures = 0
         for index in ctx.train_indices:
             for j in range(n_tenor):
@@ -102,15 +133,26 @@ class SVIARBaseline:
                 if not ok or params is None:
                     fit_failures += 1
                     continue
-                transformed[j].append(_pack(params))
+                transformed[j][index] = _pack(params)
 
         coeffs: list[list[tuple[float, float]] | None] = []
-        for series_list in transformed:
-            if len(series_list) < _MIN_AR1_POINTS:
+        transition_counts: list[int] = []
+        for series_by_index in transformed:
+            transitions = [
+                (theta, series_by_index[index + 1])
+                for index, theta in sorted(series_by_index.items())
+                if index + 1 in series_by_index
+            ]
+            transition_counts.append(len(transitions))
+            if not transitions:
                 coeffs.append(None)
                 continue
-            series = np.asarray(series_list, dtype=np.float64)
-            param_coeffs = [fit_ar1(series[:, p]) for p in range(_N_SVI)]
+            previous = np.stack([pair[0] for pair in transitions])
+            following = np.stack([pair[1] for pair in transitions])
+            param_coeffs = [
+                _fit_ar1_pairs(previous[:, parameter], following[:, parameter])
+                for parameter in range(_N_SVI)
+            ]
             coeffs.append(param_coeffs)
 
         return FittedBaseline(
@@ -121,6 +163,7 @@ class SVIARBaseline:
             hyperparameters={},
             state={
                 "ar1_coeffs": coeffs,
+                "ar1_transition_counts": transition_counts,
                 "train_fit_failures": fit_failures,
             },
         )
@@ -148,6 +191,7 @@ class SVIARBaseline:
         clip_count = 0
         fallback_tenors = 0
         issue_w = ctx.grid_w[history_end - 1]
+        d_grid = np.asarray(ctx.grid_spec.moneyness, dtype=np.float64)
 
         for j in range(n_tenor):
             tenor_coeffs = coeffs[j]
@@ -166,20 +210,19 @@ class SVIARBaseline:
                 next_theta[p] = c + phi * theta[p]
             try:
                 next_params = _unpack(next_theta)
-            except ValueError:
-                next_params, was_clipped = _clip_params(
-                    SVIParams(a=0.04, b=0.1, rho=0.0, m=0.0, sigma=0.2)
+                next_params, was_clipped = _clip_params(next_params)
+                reconstructed = np.asarray(
+                    _reconstruct_svi_on_standardized_grid(next_params, d_grid),
+                    dtype=np.float64,
                 )
-                clip_count += int(was_clipped)
+                if reconstructed.shape != (nk,) or not np.all(np.isfinite(reconstructed)):
+                    raise ValueError("SVI reconstruction must be a finite native row")
+            except (FloatingPointError, OverflowError, RuntimeError, ValueError):
                 out[j] = issue_w[j]
                 fallback_tenors += 1
                 continue
-            next_params, was_clipped = _clip_params(next_params)
             clip_count += int(was_clipped)
-            out[j] = np.asarray(
-                svi_total_variance(next_params, ctx.grid_k[history_end - 1, j]),
-                dtype=np.float64,
-            )
+            out[j] = reconstructed
 
         self.last_diagnostics = {
             "clip_count": clip_count,

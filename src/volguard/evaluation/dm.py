@@ -33,18 +33,38 @@ def _hln_factor(n: int, horizon: int = 1) -> float:
     return float(np.sqrt(max(inside, 0.0)))
 
 
+def _long_run_variance(diff: FloatArray, lag: int) -> float:
+    """Newey-West (Bartlett) long-run variance; lag 0 gives the sample variance."""
+    n = diff.size
+    if lag == 0:
+        return float(np.var(diff, ddof=1))
+    centered = diff - np.mean(diff)
+    gamma0 = float(np.dot(centered, centered) / n)
+    hac = gamma0
+    for j in range(1, lag + 1):
+        gamma_j = float(np.dot(centered[j:], centered[:-j]) / n)
+        hac += 2.0 * (1.0 - j / (lag + 1)) * gamma_j
+    return hac if hac > 0.0 else gamma0
+
+
 def diebold_mariano(
     loss_model: FloatArray,
     loss_benchmark: FloatArray,
     *,
-    lag: int = 0,
+    lag: int = 5,
     hln_correction: bool = True,
     two_sided: bool = True,
 ) -> DMResult:
     """DM test on paired daily losses (model - benchmark).
 
-    For the one-day horizon use ``lag=0``. Variance uses the sample variance of
-    the loss differential; Newey-West is unused at lag 0.
+    The long-run variance of the loss differential is the Newey-West HAC
+    estimate with Bartlett weights,
+    ``gamma_0 + 2 * sum_{j=1..lag} (1 - j / (lag + 1)) * gamma_j``, where
+    ``gamma_j`` are autocovariances of the demeaned differential (divided by
+    ``n``). ``lag=0`` uses the plain unbiased sample variance (classic DM). If the
+    HAC variance is not positive it falls back to ``gamma_0``. The HLN factor
+    (horizon 1) and ``t(n-1)`` p-values are retained. ``lag`` is clamped to
+    ``n - 1``; the result records the effective lag.
     """
     _min_obs = 2
     model = np.asarray(loss_model, dtype=np.float64).ravel()
@@ -55,13 +75,14 @@ def diebold_mariano(
         raise ValueError("need at least two observations for DM")
     if lag < 0:
         raise ValueError("lag must be nonnegative")
-    if lag != 0:
-        raise ValueError("M6 one-day DM uses lag=0 only")
+    # Short slices (e.g. a thin stress regime) cannot support the configured
+    # lag; clamp to n - 1 and report the effective lag instead of failing.
+    lag = min(lag, model.size - 1)
 
     diff = model - bench
     n = int(diff.size)
     mean = float(np.mean(diff))
-    var = float(np.var(diff, ddof=1))
+    var = _long_run_variance(diff, lag)
     if var <= 0.0:
         statistic = 0.0 if mean == 0.0 else float(np.sign(mean) * np.inf)
         p_value = 1.0 if mean == 0.0 else 0.0
