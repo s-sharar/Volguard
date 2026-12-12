@@ -8,7 +8,6 @@ skill, Diebold–Mariano) and economically (hedging and relative-value trading w
 ![Realized surface over time](reports/figures/surface_evolution.gif)
 
 Full write-up: [`docs/memo.md`](docs/memo.md). Decisions: [`docs/decisions.md`](docs/decisions.md).
-Plan: [`volguard_iv_surface_forecasting_eca4a5d2.plan.md`](./volguard_iv_surface_forecasting_eca4a5d2.plan.md).
 
 ## Headline results (26 walk-forward folds, 1,584 test days, 2022-07 → 2026-12)
 
