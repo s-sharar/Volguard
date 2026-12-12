@@ -13,8 +13,8 @@ Universal agent guidance for this project. Read by Claude Code, Cursor, Codex, a
 ## Project context
 
 VolGuard forecasts arbitrage-free implied-volatility surfaces for Deribit BTC
-options and evaluates the forecasts economically. Full plan lives in
-`volguard_iv_surface_forecasting_eca4a5d2.plan.md`.
+options and evaluates the forecasts economically. Results and methodology are in
+`docs/memo.md`; design decisions in `docs/decisions.md`.
 
 - **Stack:** Python 3.12 (via `uv`), Polars + DuckDB + Parquet for data,
   NumPy/SciPy for the math core, cvxpy+OSQP for the arbitrage-repair QP (core —
@@ -31,7 +31,7 @@ options and evaluates the forecasts economically. Full plan lives in
 
 ## Conventions
 - Pipeline stages are pure where possible and communicate via Parquet tables
-  with pandera schemas as frozen contracts (see plan sections 6, 18).
+  with pandera schemas as frozen contracts.
 - The math core (`curate/blackiv.py`, `surface/`) has zero data dependencies and
   is property-tested with hypothesis.
 - Never introduce look-ahead: every feature row carries a max-source-timestamp;
