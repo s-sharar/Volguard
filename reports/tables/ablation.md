@@ -1,0 +1,40 @@
+### ablation
+
+| subset | domain | weight_scheme | variant | split | ablation | skill_vs_full | dm_p_vs_full | skill_vs_ref | dm_p_vs_ref | full_skill_vs_ref | delta_vs_full_skill |
+|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| core | w | vega | raw | test | abl_L40_ens | 0.0141 | 0.189 | 0.0358 | 0.0574 | 0.0221 | 0.0138 |
+| core | w | vega | raw | test | abl_L5_ens | 0.0087 | 0.962 | 0.0305 | 0.0410 | 0.0221 | 0.0085 |
+| core | w | vega | raw | test | abl_lam10_ens | -0.0260 | 0.009 | -0.0033 | 0.6743 | 0.0221 | -0.0254 |
+| core | w | vega | raw | test | abl_lam1_ens | 0.0190 | 0.332 | 0.0407 | 0.1464 | 0.0221 | 0.0186 |
+| core | w | vega | raw | test | abl_lat4_ens | 0.0021 | 0.253 | 0.0241 | 0.0925 | 0.0221 | 0.0020 |
+| core | w | vega | raw | test | abl_lat64_ens | 0.0202 | 0.182 | 0.0418 | 0.0747 | 0.0221 | 0.0197 |
+| core | w | vega | raw | test | abl_level_ens | 0.1093 | 0.447 | 0.1289 | 0.3911 | 0.0221 | 0.1069 |
+| core | w | vega | raw | test | abl_nofeat_ens | 0.0345 | 0.224 | 0.0558 | 0.1139 | 0.0221 | 0.0337 |
+| core | w | vega | raw | test | abl_nopen_ens | 0.0015 | 0.104 | 0.0235 | 0.2065 | 0.0221 | 0.0015 |
+| core | w | vega | repaired | test | abl_L40_ens | 0.0154 | 0.676 | 0.0223 | 0.3306 | 0.0038 | 0.0185 |
+| core | w | vega | repaired | test | abl_L5_ens | 0.0123 | 0.346 | 0.0191 | 0.4216 | 0.0038 | 0.0153 |
+| core | w | vega | repaired | test | abl_lam10_ens | -0.0500 | 0.046 | -0.0471 | 0.0725 | 0.0038 | -0.0508 |
+| core | w | vega | repaired | test | abl_lam1_ens | -3.080e-04 | 0.170 | 0.0061 | 0.9113 | 0.0038 | 0.0023 |
+| core | w | vega | repaired | test | abl_lat4_ens | -4.434e-05 | 0.562 | 0.0075 | 0.3967 | 0.0038 | 0.0037 |
+| core | w | vega | repaired | test | abl_lat64_ens | 0.0249 | 0.204 | 0.0309 | 0.1980 | 0.0038 | 0.0272 |
+| core | w | vega | repaired | test | abl_level_ens | 0.0067 | 0.984 | 0.0265 | 0.7218 | 0.0038 | 0.0227 |
+| core | w | vega | repaired | test | abl_nofeat_ens | 0.0341 | 0.214 | 0.0406 | 0.1307 | 0.0038 | 0.0368 |
+| core | w | vega | repaired | test | abl_nopen_ens | 0.0055 | 0.737 | 0.0125 | 0.6367 | 0.0038 | 0.0087 |
+| full | w | vega | raw | test | abl_L40_ens | -0.0134 | 0.000 | 0.1277 | 5.987e-06 | 0.1393 | -0.0116 |
+| full | w | vega | raw | test | abl_L5_ens | -0.0035 | 0.075 | 0.1363 | 1.813e-06 | 0.1393 | -0.0030 |
+| full | w | vega | raw | test | abl_lam10_ens | -0.1298 | 0.000 | 0.0276 | 0.5650 | 0.1393 | -0.1117 |
+| full | w | vega | raw | test | abl_lam1_ens | -0.0310 | 0.000 | 0.1126 | 1.106e-04 | 0.1393 | -0.0266 |
+| full | w | vega | raw | test | abl_lat4_ens | -0.0164 | 0.001 | 0.1252 | 6.282e-06 | 0.1393 | -0.0141 |
+| full | w | vega | raw | test | abl_lat64_ens | 0.0101 | 0.906 | 0.1480 | 2.568e-07 | 0.1393 | 0.0087 |
+| full | w | vega | raw | test | abl_level_ens | 0.0779 | 0.146 | 0.2064 | 4.808e-04 | 0.1393 | 0.0671 |
+| full | w | vega | raw | test | abl_nofeat_ens | 0.0274 | 0.210 | 0.1629 | 1.915e-07 | 0.1393 | 0.0236 |
+| full | w | vega | raw | test | abl_nopen_ens | -0.0046 | 0.005 | 0.1353 | 2.882e-06 | 0.1393 | -0.0040 |
+| full | w | vega | repaired | test | abl_L40_ens | -0.0135 | 0.002 | 0.1247 | 1.121e-05 | 0.1366 | -0.0119 |
+| full | w | vega | repaired | test | abl_L5_ens | -0.0030 | 0.046 | 0.1337 | 8.306e-06 | 0.1366 | -0.0030 |
+| full | w | vega | repaired | test | abl_lam10_ens | -0.1376 | 0.000 | 0.0162 | 0.8636 | 0.1366 | -0.1204 |
+| full | w | vega | repaired | test | abl_lam1_ens | -0.0360 | 0.000 | 0.1047 | 4.931e-04 | 0.1366 | -0.0320 |
+| full | w | vega | repaired | test | abl_lat4_ens | -0.0176 | 0.000 | 0.1214 | 2.433e-05 | 0.1366 | -0.0153 |
+| full | w | vega | repaired | test | abl_lat64_ens | 0.0109 | 0.774 | 0.1459 | 3.464e-07 | 0.1366 | 0.0093 |
+| full | w | vega | repaired | test | abl_level_ens | 0.0643 | 0.248 | 0.1946 | 5.951e-04 | 0.1366 | 0.0580 |
+| full | w | vega | repaired | test | abl_nofeat_ens | 0.0283 | 0.163 | 0.1611 | 7.662e-07 | 0.1366 | 0.0244 |
+| full | w | vega | repaired | test | abl_nopen_ens | -0.0036 | 0.011 | 0.1333 | 3.697e-06 | 0.1366 | -0.0033 |

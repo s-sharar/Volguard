@@ -37,3 +37,6 @@ ablations:
   abl_L40: {lookback_days: 40}
   abl_lat4: {latent_dim: 4}
   abl_lat64: {latent_dim: 64}
+  # M9 penalty-strength sensitivity (lambda 0 = abl_nopen, 0.1 = frozen model_a).
+  abl_lam1: {lambda_butterfly: 1.0, lambda_calendar: 1.0}
+  abl_lam10: {lambda_butterfly: 10.0, lambda_calendar: 10.0}

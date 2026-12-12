@@ -34,7 +34,7 @@ SUBSETS: dict[str, frozenset[Cell]] = {
 }
 
 _GROUP = ["subset", "domain", "weight_scheme", "variant", "split"]
-_ATOM_KEYS = [
+ATOM_KEYS = [
     "fold_id",
     "split",
     "target_date",
@@ -49,15 +49,20 @@ _SAMPLE_FOR_VARIANT = {"raw": "full", "repaired": "repair_paired"}
 _MIN_DM_DAYS = 2
 
 
-def select_atoms(atomic: pl.DataFrame) -> pl.DataFrame:
-    """Keep the sample each variant is evaluated on (raw: full, repaired: paired)."""
+def atom_sample_expr() -> pl.Expr:
+    """Predicate keeping the sample each variant is evaluated on (works on lazy scans)."""
     cond = pl.lit(False)
     for variant, sample in _SAMPLE_FOR_VARIANT.items():
         cond = cond | ((pl.col("variant") == variant) & (pl.col("sample") == sample))
-    return atomic.filter(cond)
+    return cond
 
 
-def _with_subset(atoms: pl.DataFrame, subsets: dict[str, frozenset[Cell]]) -> pl.DataFrame:
+def select_atoms(atomic: pl.DataFrame) -> pl.DataFrame:
+    """Keep the sample each variant is evaluated on (raw: full, repaired: paired)."""
+    return atomic.filter(atom_sample_expr())
+
+
+def with_subset(atoms: pl.DataFrame, subsets: dict[str, frozenset[Cell]]) -> pl.DataFrame:
     """Stack one copy of the atoms per subset, restricted to the subset's cells."""
     parts = []
     for name, cells in subsets.items():
@@ -84,14 +89,14 @@ def _matched_daily(atoms: pl.DataFrame, benchmark_id: str) -> pl.DataFrame:
     """Per model, daily sums over atoms present in both the model and the benchmark."""
     bench = atoms.filter(pl.col("model_id") == benchmark_id).select(
         [
-            *_ATOM_KEYS,
+            *ATOM_KEYS,
             "subset",
             pl.col("weight").alias("w_b"),
             pl.col("squared_error").alias("se_b"),
         ]
     )
     models = atoms.filter(pl.col("model_id") != benchmark_id)
-    joined = models.join(bench, on=[*_ATOM_KEYS, "subset"], how="inner")
+    joined = models.join(bench, on=[*ATOM_KEYS, "subset"], how="inner")
     return joined.group_by([*_DAILY_KEYS, "model_id"]).agg(
         sw_m=pl.col("weight").sum(),
         swse_m=(pl.col("weight") * pl.col("squared_error")).sum(),
@@ -150,7 +155,7 @@ def compute_subset_metrics(
     dm_fn: DmFn = diebold_mariano,
 ) -> pl.DataFrame:
     """Long table of subset metrics: MSE/RMSE/MAE, matched skill vs benchmark, DM."""
-    atoms = _with_subset(select_atoms(atomic), subsets or SUBSETS)
+    atoms = with_subset(select_atoms(atomic), subsets or SUBSETS)
     base = _fold_and_pooled(_daily(atoms), ["sw", "swse", "swae", "n_atoms"])
     base = base.with_columns(
         mse=pl.col("swse") / pl.col("sw"),

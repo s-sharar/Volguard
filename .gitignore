@@ -67,3 +67,8 @@ tmp/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Generated artifacts (backtests, studies); report parquet copies of the markdown tables
+experiments/backtests/
+experiments/studies/
+reports/tables/*.parquet

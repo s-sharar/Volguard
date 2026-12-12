@@ -165,6 +165,8 @@ def _train_ml(
     smoke: bool,
     run_id: str | None,
     evaluate: bool,
+    variants: str | None = None,
+    ensemble_only: bool = False,
 ) -> None:
     """Dispatch the M7 ML forecasters (torch is imported lazily)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -182,6 +184,8 @@ def _train_ml(
         smoke=smoke,
         run_id=run_id,
         evaluate=evaluate,
+        variants=None if variants is None else tuple(v.strip() for v in variants.split(",")),
+        ensemble_only=ensemble_only,
     )
     console.print(
         f"[green]train[/green]: {result.run_id} units={len(result.units)} "
@@ -213,11 +217,17 @@ def train(
         "--update-log/--no-update-log",
         help="Append headline results to docs/experiment-log.md.",
     ),
+    variants: str | None = typer.Option(
+        None, help="ML only: comma-separated variants to run (e.g. ablation names)."
+    ),
+    ensemble_only: bool = typer.Option(
+        False, "--ensemble-only", help="ML only: evaluate only the seed ensembles (*_ens)."
+    ),
 ) -> None:
     """Layer 4 — train a baseline or ML forecaster (M6/M7)."""
     key = model.strip().lower()
     if key in _ML_COMMANDS:
-        _train_ml(key, folds, seeds, smoke, run_id, evaluate_after)
+        _train_ml(key, folds, seeds, smoke, run_id, evaluate_after, variants, ensemble_only)
         return
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -362,9 +372,27 @@ def backtest(
 
 
 @app.command()
-def report() -> None:
-    """Layer 6 — render figures and assemble the research memo (M10)."""
-    _todo("report")
+def report(
+    runs: str = typer.Option(..., "--runs", help="Comma-separated evaluated run ids."),
+    out: str = typer.Option("reports", "--out", help="Output directory."),
+    reference: str = typer.Option("b0", "--reference", help="Benchmark model id."),
+    strong_reference: str = typer.Option("b4", "--strong-reference", help="Strong baseline id."),
+) -> None:
+    """Layer 6 - robustness tables and figure pack for evaluated runs (M9/M10)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from pathlib import Path  # noqa: PLC0415
+
+    from volguard.reporting.run import build_report  # noqa: PLC0415
+
+    run_ids = [r.strip() for r in runs.split(",") if r.strip()]
+    summary = build_report(
+        run_ids, Path(out), reference=reference, strong_reference=strong_reference
+    )
+    n_fig, n_tab = len(summary["figures"]), len(summary["tables"])
+    console.print(
+        f"[green]report[/green]: {n_tab} tables, {n_fig} figures, "
+        f"{summary['seconds']}s -> {Path(out).resolve()}"
+    )
 
 
 @app.command()
