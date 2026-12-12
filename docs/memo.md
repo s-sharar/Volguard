@@ -12,7 +12,7 @@ on 26 expanding walk-forward folds (1,584 test days, 2022-07 → 2026-12). Again
 a per-cell HAR ridge (B4) has skill +0.32 on the full grid and +0.30 on the liquid core
 (30/60/90d, |d| ≤ 1.5); a per-cell EWMA (B1) +0.30 / +0.24. Neither neural model beats them:
 the residual GRU forecaster (Model A, 3-seed ensemble) reaches +0.14 / +0.02 and the arbitrage-free
-eSSVI decoder (Model B) +0.17 / +0.20 (core not significant). The best Model A ablation (level
+eSSVI decoder (Model B) +0.17 / +0.20 (core p = 0.09). The best Model A ablation (level
 target instead of a residual) reaches +0.21 / +0.13. Model B and the level-target Model A are
 arbitrage-free on every test day; certified repair of other forecasts never costs accuracy
 (it lowers core MSE by 0.5–11%). Most of the forecastable signal is fit noise in trade-based
@@ -118,12 +118,12 @@ Full tables: `reports/tables/skill_summary.md`, `skill_vs_strong_reference.md`.
 
 | model | full raw | core raw | full repaired | core repaired |
 |---|---|---|---|---|
-| B1 EWMA | +0.297 (p<0.001) | +0.242 (p=0.020) | +0.288 | +0.177 (p=0.001) |
-| B2 SVI-AR(1) | +0.119 | +0.112 (p=0.45) | +0.109 | +0.014 |
+| B1 EWMA | +0.297 (p<0.001) | +0.242 (p=0.016) | +0.288 | +0.177 (p<0.001) |
+| B2 SVI-AR(1) | +0.119 | +0.112 (p=0.41) | +0.109 | +0.014 |
 | B3 PCA-VAR | +0.166 | +0.037 (p=0.74) | +0.153 | −0.076 |
-| **B4 HAR ridge** | **+0.324** (p<0.001) | **+0.297** (p=0.028) | **+0.314** | **+0.217** (p=0.003) |
-| Model A ens | +0.139 (p<0.001) | +0.022 (p=0.17) | +0.137 | +0.004 |
-| Model B ens | +0.168 (p<0.001) | +0.196 (p=0.11) | +0.156 | +0.102 (p=0.08) |
+| **B4 HAR ridge** | **+0.324** (p<0.001) | **+0.297** (p=0.021) | **+0.314** | **+0.217** (p=0.001) |
+| Model A ens | +0.139 (p<0.001) | +0.022 (p=0.07) | +0.137 | +0.004 |
+| Model B ens | +0.168 (p<0.001) | +0.196 (p=0.09) | +0.156 | +0.102 (p=0.04) |
 | Model A, level target (ablation) | +0.206 | +0.129 | +0.195 | +0.027 |
 
 - **Where the skill is.** Per-cell skill (`figures/skill_heatmaps.png`) is largest at 90–180d and
@@ -193,10 +193,10 @@ accuracy at 30d ATM, not its grid-wide skill.
 
 | model | lag 0 net (Sharpe) | lag 0 gross | lag 1 net (Sharpe) | lag 1 gross |
 |---|---|---|---|---|
-| B1 | +745k (2.44) | +1.09M | −360k (−2.02) | −11k |
+| B1 | +744k (2.44) | +1.09M | −360k (−2.02) | −11k |
 | B4 | +1.30M (3.00) | +2.06M | −608k (−3.01) | +85k |
 | Model A ens | +580k (2.65) | +838k | −207k (−1.42) | +48k |
-| Model B ens | +230k (0.59) | +1.04M | −791k (−4.49) | −15k |
+| Model B ens | +233k (0.60) | +1.04M | −790k (−4.48) | −15k |
 
 Lag 0 trades at the same fitted surface the signal is measured against, so it books the
 reversal of fit noise as profit. With a one-day implementation lag the gross P&L of every model

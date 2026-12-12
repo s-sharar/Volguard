@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
+from m8_support import TENORS, synthetic_surface
 from volguard.backtest.config import CostsConfig
 from volguard.backtest.cost_model import (
     SpreadTable,
@@ -16,6 +18,8 @@ from volguard.backtest.cost_model import (
     scenario_multiplier,
 )
 from volguard.backtest.costs import build_costs
+from volguard.backtest.pricing import OptionSpec, SurfaceView, value_option
+from volguard.backtest.structures import Leg, trade_cost
 from volguard.config import DataConfig
 
 CFG = CostsConfig()
@@ -133,3 +137,27 @@ def test_execution_cost_fee_and_scenarios() -> None:
     assert scenario_multiplier(CFG, "optimistic", stressed_day=True) == 0.5
     assert scenario_multiplier(CFG, "stressed", stressed_day=False) == 1.0
     assert scenario_multiplier(CFG, "stressed", stressed_day=True) == 2.0
+
+
+def test_exit_cost_uses_the_remaining_tenor_and_current_moneyness() -> None:
+    w, k = synthetic_surface(0.55, 0.0)
+    surface = SurfaceView(np.asarray(TENORS, dtype=float) / 365.0, k, w)
+    rows = [
+        {"date": date(2024, 1, 1), "tenor_days": t, "d_bucket": b, "spread_iv_median": v,
+         "spread_iv_p75": v, "spread_btc_median": 0.0, "n": 20}
+        for t, b, v in ((7.0, 0, 0.10), (14.0, 0, 0.01), (7.0, 3, 0.40), (14.0, 3, 0.04))
+    ]  # fmt: skip
+    table = SpreadTable(pl.DataFrame(rows), CFG)
+    entry, forward = date(2024, 1, 2), 40_000.0
+    leg = Leg(OptionSpec(forward, entry + timedelta(days=14), 1), 1.0, 14, 0)
+
+    def spread_used(asof: date, fwd: float) -> float:
+        cost = trade_cost((leg,), surface, fwd, asof, table=table, costs=CFG, mult=1.0)
+        assert cost is not None
+        vega = value_option(leg.spec, surface, fwd, asof).vega
+        return cost[0] / (0.5 * abs(vega))
+
+    later = entry + timedelta(days=7)
+    assert spread_used(entry, forward) == pytest.approx(0.01)  # entry: stored 14d ATM bucket
+    assert spread_used(later, forward) == pytest.approx(0.10)  # 7 days left -> 7d bucket
+    assert spread_used(later, forward * 2.0) == pytest.approx(0.40)  # moved to the |d|>=1.5 wing

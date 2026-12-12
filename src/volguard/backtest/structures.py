@@ -163,6 +163,24 @@ def value_legs(
     return Valuation(price, delta, Exposure(vega, gamma, tenor_vega))
 
 
+def _current_bucket(
+    leg: Leg, surface: SurfaceView, forward: float, asof: date, edges: list[float]
+) -> tuple[float, int]:
+    """Spread bucket of ``leg`` as it trades on ``asof``: remaining tenor and current |d|.
+
+    On the entry day this is the bucket stored on the leg; on a later exit the option has
+    less time left and may have moved into another moneyness bucket.
+    """
+    days = (leg.spec.expiry - asof).days
+    if days == leg.tenor_days or days <= 0:
+        return float(leg.tenor_days), leg.d_bucket
+    w_atm = surface.total_variance(0.0, days / 365.0)
+    if w_atm <= 0.0:
+        return float(days), leg.d_bucket
+    d = math.log(leg.spec.strike / forward) / math.sqrt(w_atm)
+    return float(days), d_bucket_of(abs(d), edges)
+
+
 def trade_cost(
     legs: tuple[Leg, ...],
     surface: SurfaceView,
@@ -177,7 +195,8 @@ def trade_cost(
     """One-way ``(execution, fees)`` USD to trade ``legs`` at ``scale``; ``None`` if no spread."""
     execution = fees = 0.0
     for leg in legs:
-        spread = table.lookup(asof, leg.tenor_days, leg.d_bucket)
+        tenor, bucket = _current_bucket(leg, surface, forward, asof, costs.d_bucket_edges)
+        spread = table.lookup(asof, tenor, bucket)
         if spread is None:
             return None
         v = value_option(leg.spec, surface, forward, asof)
