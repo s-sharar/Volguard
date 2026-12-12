@@ -59,3 +59,8 @@ in `experiments/registry.duckdb`; this file is the human-readable narrative.
 
 - `volguard report --runs 20261212T170716Z-b2574f33,mlA_v1,mlB_v1,mlA_v1-p2 --out reports`
   → 18 tables, 11 figures (51 s).
+
+## Fixes after review (Codex on PRs 12/13)
+
+- DM daily losses divided by unsorted weights (p-values only; skill unchanged). Corrected p-values now in the memo and reports.
+- T2 exit costs now use the remaining tenor and current moneyness bucket. Backtests re-run (old outputs kept as `experiments/backtests/_pre_exitfix_*`); base net P&L moved by at most ~$3k, lag-1 gross unchanged.

@@ -130,7 +130,7 @@ def _dm_rows(matched: pl.DataFrame, lag: int, dm_fn: DmFn) -> pl.DataFrame:
         if grp.height < _MIN_DM_DAYS:
             continue
         ordered = grp.sort("target_date")
-        loss_m = (ordered["swse_m"] / grp["sw_m"]).to_numpy().astype(np.float64)
+        loss_m = (ordered["swse_m"] / ordered["sw_m"]).to_numpy().astype(np.float64)
         loss_b = (ordered["swse_b"] / ordered["sw_b"]).to_numpy().astype(np.float64)
         res = dm_fn(loss_m, loss_b, lag=lag)
         row = dict(zip(keys, key, strict=True))

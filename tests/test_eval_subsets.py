@@ -11,6 +11,7 @@ import pytest
 from volguard.evaluation.dm import DMResult
 from volguard.evaluation.subsets import (
     SUBSETS,
+    _dm_rows,
     compute_subset_metrics,
     headline_markdown,
 )
@@ -96,3 +97,30 @@ def test_headline_markdown_lists_models() -> None:
     md = headline_markdown(res)
     assert "| w | raw | core | m |" in md
     assert "skill vs b0" in md
+
+
+def test_dm_daily_losses_pair_numerator_and_weight_by_date() -> None:
+    days = [date(2024, 1, 1) + timedelta(days=i) for i in range(4)]
+    weights = [1.0, 2.0, 4.0, 8.0]
+    rows = [
+        {"subset": "core", "domain": "w", "weight_scheme": "vega", "variant": "raw",
+         "split": "test", "model_id": "m", "target_date": d,
+         "swse_m": 0.5 * w * (i + 1), "sw_m": w, "swse_b": w * (i + 1), "sw_b": w}
+        for i, (d, w) in enumerate(zip(days, weights, strict=True))
+    ][::-1]  # fmt: skip  # reverse date order: group-by output order is not guaranteed
+    seen: dict[str, np.ndarray] = {}
+
+    def capture(loss_m: np.ndarray, loss_b: np.ndarray, *, lag: int) -> DMResult:
+        seen["m"], seen["b"] = loss_m, loss_b
+        return DMResult(
+            statistic=0.0,
+            p_value=1.0,
+            mean_loss_diff=0.0,
+            n=len(loss_m),
+            lag=lag,
+            hln_correction=True,
+        )
+
+    _dm_rows(pl.DataFrame(rows), lag=0, dm_fn=capture)
+    np.testing.assert_allclose(seen["m"], [0.5, 1.0, 1.5, 2.0])
+    np.testing.assert_allclose(seen["b"], [1.0, 2.0, 3.0, 4.0])
