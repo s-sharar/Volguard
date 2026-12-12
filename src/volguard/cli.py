@@ -330,10 +330,35 @@ def core_metrics(
     console.print(f"[green]core-metrics[/green]: wrote {out_dir}")
 
 
+@app.command(name="build-costs")
+def build_costs() -> None:
+    """Layer 5a - quoted-spread table from Tardis free days (M8)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from volguard.backtest.config import CostsConfig  # noqa: PLC0415
+    from volguard.backtest.costs import build_costs as run_build_costs  # noqa: PLC0415
+
+    data_cfg = load_config("data", DataConfig)
+    costs_cfg = load_config("costs", CostsConfig)
+    table, reports = run_build_costs(data_cfg, costs_cfg)
+    console.print(f"[green]build-costs[/green]: {len(reports)} days, {table.height} bucket rows")
+
+
 @app.command()
-def backtest() -> None:
-    """Layer 5 — hedging + relative-value economic evaluation (M8)."""
-    _todo("backtest")
+def backtest(
+    run_id: str | None = typer.Option(
+        None, "--run-id", help="Run id to backtest; defaults to the latest trained run."
+    ),
+    models: str | None = typer.Option(None, "--models", help="Comma-separated model ids."),
+) -> None:
+    """Layer 5 - hedging (T1) + relative-value (T2) economic evaluation (M8)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from volguard.backtest.runner import run_backtest  # noqa: PLC0415
+
+    eval_cfg = load_config("eval", EvalConfig)
+    data_cfg = load_config("data", DataConfig)
+    model_ids = None if models is None else tuple(m.strip() for m in models.split(",") if m.strip())
+    result = run_backtest(run_id=run_id, models=model_ids, eval_cfg=eval_cfg, data_cfg=data_cfg)
+    console.print(f"[green]backtest[/green]: {result.run_id} -> {result.out_dir}")
 
 
 @app.command()

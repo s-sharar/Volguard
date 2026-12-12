@@ -1,0 +1,33 @@
+# M8 backtest parameters (spec sections 4-6). Data-dependent thresholds
+# (quality p95/p5, repair-distance p95, DVOL p90) are fitted on train/validation
+# at run time; only fixed caps live here.
+t1:
+  tenor_days: 30
+  variants: [raw, repaired]
+
+t2:
+  vega_budget_usd_per_volpt: 1000.0
+  top_n: 3
+  signal_cost_mult: 1.5
+  max_hold_days: 5
+  calendars: [[7, 14], [14, 30], [30, 60], [60, 90], [90, 180]]
+  rr_tenors: [14, 30, 60]
+  rr_abs_d: 1.0
+  # Implementation-lag robustness. Daily surfaces carry i.i.d. fit noise, so a signal formed
+  # against today's fitted surface and traded at that same surface books noise reversal as
+  # profit. Lag 0 = signal and entry on the same surface; lag 1 = the signal comes from the
+  # previous day's forecast (vs its own issue surface) and is traded one day later.
+  execution_lags: [0, 1]
+
+risk:
+  net_vega_cap_mult: 2.0       # x vega budget
+  tenor_vega_cap_mult: 2.0
+  gamma_cap_mult: 40.0         # |dollar gamma per 1% move| cap, x vega budget
+  max_changes_per_day: 4
+  quality_rmse_quantile: 0.95
+  quality_min_n_quantile: 0.05
+  repair_distance_quantile: 0.95
+  dvol_halve_quantile: 0.90
+  max_surface_age_s: 21600.0
+  capital_per_vega_usd: 50.0   # capital = n_structures x vega budget x this
+  kill_drawdown_frac: 0.20
