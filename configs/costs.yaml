@@ -1,0 +1,25 @@
+# M8 transaction-cost model (spec sections 3, 6).
+# NOTE: fee levels MUST be checked against Deribit's current fee page
+# (https://www.deribit.com/kb/fees) before any result is quoted; they are
+# configuration, not facts baked into the code.
+snap_hour_utc: 8
+snap_minute_utc: 5
+quote_window_minutes: 15
+min_tenor_days: 2.0
+max_tenor_days: 270.0
+grid_tenors_days: [7, 14, 30, 60, 90, 180]
+d_bucket_edges: [0.5, 1.0, 1.5]      # |d| buckets [0,.5) [.5,1) [1,1.5) [1.5,inf)
+
+asof_free_days: 6          # most recent free days on or before the trade date
+min_bucket_n: 5            # fewer quotes -> fall back to the nearest tenor
+
+# Execution cost per leg = mult * spread_iv / 2 (IV points x vega).
+cost_mult:
+  optimistic: 0.5
+  base: 1.0
+  stressed: 2.0            # applied when DVOL > fold train-only p80; base otherwise
+
+# Fees (verify against Deribit!).
+option_fee_btc: 0.0003     # taker, per contract of 1 BTC notional
+option_fee_cap_frac: 0.125 # capped at 12.5% of option premium
+hedge_fee_frac: 0.0005     # perpetual taker, fraction of notional
