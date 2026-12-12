@@ -25,6 +25,7 @@ from volguard.config import (
     load_config,
 )
 
+_ML_COMMANDS = ("model-a", "model-b", "ml-ablations")
 _INGEST_SOURCES = ("deribit-history", "tardis", "underlying", "all")
 
 app = typer.Typer(
@@ -148,11 +149,59 @@ def features(
     )
 
 
+def _int_list(raw: str | None, name: str) -> list[int] | None:
+    if raw is None:
+        return None
+    try:
+        return [int(part) for part in raw.split(",") if part.strip()]
+    except ValueError as exc:
+        raise typer.BadParameter(f"{name} must be comma-separated integers") from exc
+
+
+def _train_ml(
+    key: str,
+    folds: str | None,
+    seeds: str | None,
+    smoke: bool,
+    run_id: str | None,
+    evaluate: bool,
+) -> None:
+    """Dispatch the M7 ML forecasters (torch is imported lazily)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from volguard.models.ml.command import load_model_configs, run_ml_command  # noqa: PLC0415
+
+    cfg_a, cfg_b = load_model_configs()
+    result = run_ml_command(
+        key,  # type: ignore[arg-type]
+        eval_cfg=load_config("eval", EvalConfig),
+        data_cfg=load_config("data", DataConfig),
+        cfg_a=cfg_a,
+        cfg_b=cfg_b,
+        folds=_int_list(folds, "folds"),
+        seeds=_int_list(seeds, "seeds"),
+        smoke=smoke,
+        run_id=run_id,
+        evaluate=evaluate,
+    )
+    console.print(
+        f"[green]train[/green]: {result.run_id} units={len(result.units)} "
+        f"harness_run={result.harness_run_id}"
+    )
+    for mid, skill in result.skills.items():
+        console.print(f"  {mid}: {skill}")
+
+
 @app.command()
 def train(
     model: str = typer.Argument(
         ...,
-        help="Model id: b0..b4 | baselines (all) | model-a | model-b (M7)",
+        help="Model id: b0..b4 | baselines (all) | model-a | model-b | ml-ablations (M7)",
+    ),
+    folds: str | None = typer.Option(None, help="ML only: comma-separated fold ids."),
+    seeds: str | None = typer.Option(None, help="ML only: comma-separated seeds."),
+    smoke: bool = typer.Option(False, "--smoke", help="ML only: folds 0-1, seed 0, 3 epochs."),
+    run_id: str | None = typer.Option(
+        None, "--run-id", help="ML only: resume (or name) an ML run directory."
     ),
     evaluate_after: bool = typer.Option(
         True,
@@ -167,8 +216,8 @@ def train(
 ) -> None:
     """Layer 4 — train a baseline or ML forecaster (M6/M7)."""
     key = model.strip().lower()
-    if key.startswith("model-"):
-        _todo(f"train[{model}]")
+    if key in _ML_COMMANDS:
+        _train_ml(key, folds, seeds, smoke, run_id, evaluate_after)
         return
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -247,6 +296,38 @@ def evaluate(
         f"[green]evaluate[/green]: {result.run_id} "
         f"repair_failures={result.repair_failures} metrics={len(result.metrics)}"
     )
+
+
+@app.command(name="core-metrics")
+def core_metrics(
+    run_id: str = typer.Option(..., "--run-id", help="Evaluated run id."),
+    out: str | None = typer.Option(
+        None, "--out", help="Output dir; defaults to experiments/runs/<run>/core_metrics."
+    ),
+) -> None:
+    """Full-grid vs liquid-core subset metrics, matched skill and DM (from atomic errors)."""
+    from pathlib import Path  # noqa: PLC0415
+
+    import polars as pl  # noqa: PLC0415
+
+    from volguard.evaluation.subsets import (  # noqa: PLC0415
+        compute_subset_metrics,
+        headline_markdown,
+        latest_atomic_path,
+    )
+    from volguard.experiments.store import RunStore  # noqa: PLC0415
+
+    eval_cfg = load_config("eval", EvalConfig)
+    run_dir = RunStore(eval_cfg.artifacts.runs_dir).run_dir(run_id)
+    atomic = pl.read_parquet(latest_atomic_path(run_dir))
+    metrics = compute_subset_metrics(atomic, dm_lag=eval_cfg.significance.dm_lag)
+    out_dir = Path(out) if out else run_dir / "core_metrics"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    metrics.write_parquet(out_dir / "core_metrics.parquet")
+    table = headline_markdown(metrics)
+    (out_dir / "core_metrics.md").write_text(table + "\n", encoding="utf-8")
+    console.print(table, markup=False, highlight=False)
+    console.print(f"[green]core-metrics[/green]: wrote {out_dir}")
 
 
 @app.command()

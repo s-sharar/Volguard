@@ -46,6 +46,7 @@ data/
 
 # Experiments & model checkpoints
 experiments/runs/
+experiments/ml/
 experiments/registry.duckdb
 experiments/*.duckdb
 

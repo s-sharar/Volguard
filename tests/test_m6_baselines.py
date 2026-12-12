@@ -556,3 +556,17 @@ def test_future_poison_does_not_change_earlier_b1_forecasts() -> None:
     for ra, rb in zip(a.records, b.records, strict=True):
         if ra.target_date < clean.dates[-1]:
             np.testing.assert_allclose(ra.raw_w, rb.raw_w)
+
+
+def test_b2_slice_cache_is_bit_identical() -> None:
+    from volguard.models.baselines import b2  # noqa: PLC0415
+
+    k = np.linspace(-0.3, 0.3, 9)
+    w = 0.02 + 0.05 * k**2 + 0.01 * k
+    b2._SLICE_CACHE.clear()
+    uncached = b2._fit_slice_uncached(k, w, 30 / 365)
+    first = b2._fit_slice_from_grid(k, w, 30 / 365)
+    second = b2._fit_slice_from_grid(k.copy(), w.copy(), 30 / 365)
+    assert first == uncached
+    assert second is first
+    assert len(b2._SLICE_CACHE) == 1

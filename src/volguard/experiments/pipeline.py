@@ -543,16 +543,28 @@ def evaluate_run(  # noqa: PLR0912, PLR0915
             for record in getattr(result, "atomic_errors", ())
         ]
         store.write_evaluation_parquet(
-            rid, attempt_id, "metrics/long.parquet", pl.DataFrame(metric_rows)
+            rid,
+            attempt_id,
+            "metrics/long.parquet",
+            pl.DataFrame(metric_rows, infer_schema_length=None),
         )
         store.write_evaluation_parquet(
-            rid, attempt_id, "diagnostics/long.parquet", pl.DataFrame(diagnostic_rows)
+            rid,
+            attempt_id,
+            "diagnostics/long.parquet",
+            pl.DataFrame(diagnostic_rows, infer_schema_length=None),
         )
         store.write_evaluation_parquet(
-            rid, attempt_id, "significance/long.parquet", pl.DataFrame(significance_rows)
+            rid,
+            attempt_id,
+            "significance/long.parquet",
+            pl.DataFrame(significance_rows, infer_schema_length=None),
         )
         store.write_evaluation_parquet(
-            rid, attempt_id, "errors/atomic.parquet", pl.DataFrame(atomic_rows)
+            rid,
+            attempt_id,
+            "errors/atomic.parquet",
+            pl.DataFrame(atomic_rows, infer_schema_length=None),
         )
         store.write_evaluation_json(rid, attempt_id, "summary.json", summary)
         store.write_evaluation_parquet(

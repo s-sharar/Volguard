@@ -1,5 +1,7 @@
-# Model A — residual grid forecaster (plan section 10).
-# Placeholder hyperparameters; frozen after fold 2 during walk-forward.
+# Model A — residual grid forecaster (plan section 10; M7 spec section 2).
+# Defaults below are the starting point; the search grid is run on folds 0/1
+# (seed 0) and the winner is frozen for every fold.
+kind: a
 lookback_days: 20
 latent_dim: 16
 gru_hidden: 32
@@ -7,4 +9,31 @@ lambda_butterfly: 0.1
 lambda_calendar: 0.1
 target: residual   # residual (Δw over persistence) | level
 learning_rate: 1.0e-3
-max_epochs: 100
+weight_decay: 0.0
+batch_size: 64
+max_epochs: 200
+patience: 20
+grad_clip: 1.0
+
+# 5 binary axes = 32 combos > 16, so a deterministic half fraction (16 configs) is used.
+# lambda_butterfly is tied to lambda_calendar in the search.
+search:
+  max_configs: 16
+  axes:
+    learning_rate: [1.0e-3, 3.0e-3]
+    latent_dim: [8, 16]
+    gru_hidden: [32, 64]
+    weight_decay: [0.0, 1.0e-4]
+    lambda_butterfly: [0.1, 1.0]
+  tied:
+    - [lambda_butterfly, lambda_calendar]
+
+ablation_seeds: [0]
+ablations:
+  abl_nopen: {lambda_butterfly: 0.0, lambda_calendar: 0.0}
+  abl_level: {target: level}
+  abl_nofeat: {use_features: false, use_quality: false}
+  abl_L5: {lookback_days: 5}
+  abl_L40: {lookback_days: 40}
+  abl_lat4: {latent_dim: 4}
+  abl_lat64: {latent_dim: 64}

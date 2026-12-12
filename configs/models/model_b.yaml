@@ -1,0 +1,21 @@
+# Model B — constrained eSSVI decoder, arbitrage-free by construction
+# (plan section 11; M7 spec section 3). No arbitrage penalties.
+kind: b
+lookback_days: 20
+latent_dim: 16
+gru_hidden: 32
+learning_rate: 1.0e-3
+weight_decay: 0.0
+batch_size: 64
+max_epochs: 200
+patience: 20
+grad_clip: 1.0
+
+# 4 binary axes = 16 configs (full factorial).
+search:
+  max_configs: 16
+  axes:
+    learning_rate: [1.0e-3, 3.0e-3]
+    latent_dim: [8, 16]
+    gru_hidden: [32, 64]
+    weight_decay: [0.0, 1.0e-4]

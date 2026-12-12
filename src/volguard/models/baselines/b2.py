@@ -35,10 +35,32 @@ def _pack(params: SVIParams) -> FloatArray:
     return np.array([a_raw, b_raw, rho_raw, params.m, sigma_raw], dtype=np.float64)
 
 
+# Slice fits depend only on one day's (k, w, tau) row, never on the fold, so they
+# are memoised across folds and models: an expanding walk-forward otherwise refits
+# every early day once per fold. Keys are exact byte images, so results are
+# bit-identical to an uncached fit.
+_SLICE_CACHE: dict[tuple[bytes, bytes, float], tuple[SVIParams | None, bool]] = {}
+
+
 def _fit_slice_from_grid(
     k_row: FloatArray, w_row: FloatArray, tau: float
 ) -> tuple[SVIParams | None, bool]:
-    """Fit one tenor SVI slice from a native grid row; return (params, ok)."""
+    """Fit one tenor SVI slice from a native grid row; return (params, ok). Memoised."""
+    key = (
+        np.ascontiguousarray(k_row, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(w_row, dtype=np.float64).tobytes(),
+        float(tau),
+    )
+    cached = _SLICE_CACHE.get(key)
+    if cached is None:
+        cached = _fit_slice_uncached(k_row, w_row, tau)
+        _SLICE_CACHE[key] = cached
+    return cached
+
+
+def _fit_slice_uncached(
+    k_row: FloatArray, w_row: FloatArray, tau: float
+) -> tuple[SVIParams | None, bool]:
     w = np.maximum(np.asarray(w_row, dtype=np.float64), 0.0)
     if not np.all(np.isfinite(w)) or not np.all(np.isfinite(k_row)):
         return None, False
